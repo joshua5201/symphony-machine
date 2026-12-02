@@ -287,7 +287,11 @@ Coordinator 每次依序 merge 一份，下一份 CI pending 時等待，不越�
 
 遇到 conflict 或必要的 branch update，回 Todo 交原 Lead，說明原因、PR 與受影響範圍，並移除 Ready to merge 已完成的人類交接所殘留的 `needs-human`，讓 Lead 可續做；若有新的待決人類問題，仍依升級流程加上該 label。由 Lead 在原 branch／PR 處理整合，完成受影響修改與必要 CI/CD／smoke 驗證，再回 In Review 增量審查。其他 PR head 更新也須確認受影響部分的新 head 證據，不能沿用不適用的舊證據；CI pending 時不立即啟動完整 review。審查完成後重新交接 Ready to merge；單純 timestamp 改變不使完成的 review 失效。
 
-退回與完成的狀態交接依 Linear interface contract，通常沿用 branch／PR／workpad，不固定全部重開。Runner 情境由 coordinator 負責 merge／清理，Done 由 Linear–GitHub integration 更新；Execute 不自行處理。手動情境也只能執行已有明確授權的 merge／deploy，不因 In Review、Ready to merge 或 Closed 自動取得外部操作權限。
+退回與完成的狀態交接依 Linear interface contract，通常沿用 branch／PR／workpad，不固定全部重開。Runner 情境由 coordinator 負責 merge／清理，程式碼交付的 Done 由 Linear–GitHub integration 更新。手動情境也只能執行已有明確授權的 merge／deploy，不因 In Review、Ready to merge 或 Closed 自動取得外部操作權限。
+
+### 無 PR 的 CI repair 結案
+
+CI repair 在核准範圍內自行診斷、修復及驗證。環境問題修復或有明確依據的暫時性重試若足以完成工單，Lead 可直接將該工單移到 Done。結案前須同時確認原失敗 SHA 仍為目前 target，且 GitHub 上同 SHA 的設定必要 workflows 確實執行並通過。確認工單的所有要求均完成，且無需程式變更、PR 或人類決定。先在工單留下原因、處置、SHA 和成功的 GitHub run 連結，結案時清除已解決的 `needs-human`。若仍須交付修復 PR，依既有審查與合併流程交接。
 
 ## resume
 

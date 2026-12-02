@@ -42,7 +42,7 @@ Scheduled merge groups contain the eligible PRs at admission time; later PRs wai
 
 Maintenance starts when due, including first startup. By default it starts only when an execution slot is free and no review or merge is running in that repository. It investigates one theme per round, such as duplicate implementations or documentation drift, and creates bounded tickets under `maintenance.policy` and `maintenance.max_open_tickets`. Set `maintenance.enabled: false` to disable scans. Existing work is not interrupted when product work arrives; maintenance tickets use the normal execution pool behind product work.
 
-A failed target-branch CI run pauses ordinary merges and creates a deduplicated `[CI repair]` ticket. Repair tickets take priority and still require review and passing candidate checks. Ordinary merges resume after successful target CI and observation. Missing CI evidence is unknown, never success; configure `required_workflows` to identify the workflows that establish target health.
+A failed target-branch CI run pauses ordinary merges and creates a deduplicated `[CI repair]` ticket. Repair PRs take priority and still require review and passing candidate checks. When a repair needs no PR, the Lead can close the incident after confirming that required GitHub checks passed on the original failing SHA while it remains the target, and recording the evidence in Linear. Ordinary merges resume after successful target CI and observation. Missing CI evidence is unknown, never success; configure `required_workflows` to identify the workflows that establish target health.
 
 ## Dashboard access
 

@@ -1099,7 +1099,7 @@ export class Machine {
         project: r.project,
         title,
         state: r.states.todo,
-        description: `The configured required CI failed on ${r.branch} commit ${h.sha}. ${h.url ?? ""}\nDiagnose logs using gh; restore the existing contract without broadening scope. Reuse bounded CI retries only for evidenced transient failure. No automatic revert, deployment, or credential changes. Escalate decisions requiring the owner. Acceptance: failing checks repaired, other required checks pass, and post-merge target CI is healthy. This ticket is authorized as a master-CI repair. New commits may supersede this failure: recheck current target before changing code.`,
+        description: `The configured required CI failed on ${r.branch} commit ${h.sha}. ${h.url ?? ""}\nDiagnose logs using gh; restore the existing contract without broadening scope. Use test-only recovery when the repository provides it. Reuse bounded CI retries only for evidenced transient failure. No automatic revert, deployment, or credential changes. Escalate decisions requiring the owner. Acceptance: required checks pass on the current target. If no PR is needed, use the shared workflow's CI repair completion conditions. This ticket is authorized as a master-CI repair. New commits may supersede this failure: recheck current target before changing code.`,
       }));
     this.store.set(key, issue.id);
     this.store.set(`repair:${r.id}`, issue.id);
