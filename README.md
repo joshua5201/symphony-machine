@@ -4,6 +4,10 @@ A personal Linear → Codex → GitHub workflow runner. You approve ticket scope
 
 For the orchestration idea behind this project, see [OpenAI's introduction to Symphony](https://openai.com/index/open-source-codex-orchestration-symphony/).
 
+## Project tracking
+
+The Dev Automation (`DEV`) team in Linear tracks all development automation and development environment work. Work on this repository belongs in the [Symphony Machine project](https://linear.app/khinsang-fit/project/symphony-machine-59f5b645dc9a/overview) (`P-DEV-9`).
+
 ## Prerequisites
 
 - Node.js 24+, npm, Git, GitHub CLI, and a current Codex CLI supporting `app-server` and automatic approval review (protocol tested with 0.167.0).

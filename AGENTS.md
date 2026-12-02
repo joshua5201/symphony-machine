@@ -5,6 +5,7 @@ A personal, foreground workflow runner. The repository is public; the runtime an
 - Keep the workflow in Chinese and explanatory documentation in English. The Linear interface contract defines statuses and issue handoffs; workflow modes, roles and procedures belong in the workflow, not a duplicate contract specification.
 - Keep the architecture single-process: TypeScript, Node 24+, SQLite, Codex app-server, Linear MCP, system git and gh.
 - Never commit credentials, OAuth stores, local configuration, logs, databases, or worktrees. Never print tokens. Use existing Codex/gh login and supported MCP OAuth flows.
+- Track all development automation and development environment work in the Dev Automation (`DEV`) Linear team. Use the [Symphony Machine project](https://linear.app/khinsang-fit/project/symphony-machine-59f5b645dc9a/overview) (`P-DEV-9`) for this repository's issues.
 - Linear is the authority for requirements and human decisions. GitHub is the authority for PR/CI/merge facts. SQLite tracks execution and recovery, not a second requirements database.
 - Poll external state with code; invoke agents only for meaningful work. Preserve user-configurable concurrency and foreground/tmux operation.
 - Use execFile/spawn argument arrays, never interpolate issue content into shell commands.
