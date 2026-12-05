@@ -165,6 +165,10 @@ class FakeCodex {
 }
 
 class FakeGitHub {
+  status = { head: "head-1", clean: true };
+  async worktreeStatus() {
+    return this.status;
+  }
   target = "master-sha";
   async targetCommit() {
     return this.target;
@@ -285,6 +289,8 @@ class FakeNodes {
         this.cleanups.push({ node, prNumber: command.prNumber });
     }
     const input = pending?.command ?? command;
+    if (input.kind === "worktree-status")
+      return { head: "head-1", clean: true };
     if (input.kind === "prepare")
       return {
         path: `/node/${node}/worktrees/${input.issueIdentifier}`,
@@ -311,6 +317,29 @@ class FakeNodes {
       );
     });
   }
+}
+
+for (const status of [
+  { head: "unpushed-commit", clean: true },
+  { head: "head-1", clean: false },
+]) {
+  test(`review returns an undelivered worktree to Todo (HEAD ${status.head}, clean ${status.clean})`, async (t) => {
+    const task = issue(1, { state: "In Review", prUrls: [pr(1).url] });
+    const f = await fixture(t, [task]);
+    f.store.save(
+      savedJob(task, "execution", {
+        workspace: await f.github.prepare(task.identifier),
+        prNumber: 1,
+      }),
+    );
+    f.github.prs.set(1, pr(1));
+    f.github.status = status;
+    await f.machine.tick(1000);
+    await f.machine.flush();
+    assert.equal(f.linear.issues.get(task.id)!.state, "Todo");
+    assert.equal(f.codex.runs.length, 0);
+    assert.match(f.linear.comments[0].body, /Delivery check for PR #1/);
+  });
 }
 
 test("lost lead connection reconciles the original work before review and cleans up on the lead node", async (t) => {

@@ -39,7 +39,7 @@ type Options = {
 };
 
 const entry = nodeReport.extend({
-  kind: z.enum(["prepare", "run", "cleanup", "merge"]),
+  kind: z.enum(["prepare", "run", "cleanup", "merge", "worktree-status"]),
 });
 type Entry = z.infer<typeof entry>;
 const journal = z.object({
@@ -297,6 +297,8 @@ export class NodeWorker {
       );
     if (workspace) this.activeWorkspaces.add(workspace.path);
     try {
+      if (command.kind === "worktree-status")
+        return git.worktreeStatus(workspace!.path);
       if (command.kind === "prepare")
         return await git.prepare(command.issueIdentifier);
       if (command.kind === "cleanup") {

@@ -317,6 +317,16 @@ export class GitHub {
     return this.command("gh", [...args, "--repo", this.repo.github]);
   }
 
+  async worktreeStatus(path: string) {
+    const head = await this.command("git", ["rev-parse", "HEAD"], path);
+    const changes = await this.command(
+      "git",
+      ["status", "--porcelain", "--untracked-files=all"],
+      path,
+    );
+    return { head, clean: changes.length === 0 };
+  }
+
   async targetCommit(): Promise<string> {
     await this.command("git", [
       "check-ref-format",

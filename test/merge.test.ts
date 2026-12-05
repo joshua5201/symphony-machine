@@ -125,6 +125,12 @@ function setup(
     },
   };
   const github = {
+    async worktreeStatus(path: string) {
+      return {
+        head: `reviewed-head-${path.split("eng-").at(-1)}`,
+        clean: true,
+      };
+    },
     async pr(number: number) {
       assert(prs.has(number), `Unknown PR ${number}`);
       return structuredClone(prs.get(number)!);

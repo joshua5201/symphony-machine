@@ -23,6 +23,10 @@ const workspace = z.object({
   branch: z.string(),
   baseline: z.string(),
 });
+const worktreeStatus = z.object({
+  head: z.string().regex(/^[0-9a-f]{40,64}$/),
+  clean: z.boolean(),
+});
 const runResult = z.object({
   threadId: z.string(),
   outcome: z.enum(["completed", "blocked", "failed", "interrupted"]),
@@ -61,6 +65,7 @@ const runInput = z.object({
   developerInstructions: z.string().optional(),
 });
 const nodeCommand = z.discriminatedUnion("kind", [
+  z.object({ ...repo, kind: z.literal("worktree-status"), issueIdentifier }),
   z.object({ ...repo, kind: z.literal("prepare"), issueIdentifier }),
   z.object({
     ...repo,
@@ -85,6 +90,7 @@ const nodeCommand = z.discriminatedUnion("kind", [
 export type NodeCommand = z.infer<typeof nodeCommand>;
 
 type NodeCommandResults = {
+  "worktree-status": z.infer<typeof worktreeStatus>;
   prepare: Workspace;
   run: RunResult;
   cleanup: void;
@@ -93,7 +99,7 @@ type NodeCommandResults = {
 const result = z.discriminatedUnion("status", [
   z.object({
     status: z.literal("completed"),
-    value: z.union([workspace, runResult, z.null()]),
+    value: z.union([workspace, runResult, worktreeStatus, z.null()]),
   }),
   z.object({
     status: z.literal("failed"),
@@ -472,11 +478,13 @@ export class NodeTransport {
         }
         if (report.result?.status === "completed") {
           const schema =
-            row.kind === "prepare"
-              ? workspace
-              : row.kind === "run"
-                ? runResult
-                : z.null();
+            row.kind === "worktree-status"
+              ? worktreeStatus
+              : row.kind === "prepare"
+                ? workspace
+                : row.kind === "run"
+                  ? runResult
+                  : z.null();
           schema.parse(report.result.value);
         }
         this.db

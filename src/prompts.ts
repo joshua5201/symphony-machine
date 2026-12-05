@@ -38,6 +38,7 @@ export function executionPrompt(
 ): string {
   return `$symphony-execute ${issue.identifier} (${issue.url})
 This is a headless session. Bundled skill: ${JSON.stringify(executionSkill.path)}; shared workflow: ${JSON.stringify(c.codex.workflow)}.
+For PR delivery, move the issue to In Review only after all intended changes are committed and pushed to the PR branch, the ticket worktree is clean, and required CI checks have passed on that exact commit. Verify that local HEAD matches the GitHub PR head. Keep the issue In Progress while CI is pending. If CI fails, fix the failure, push the updated commit, and verify CI again.
 Linear state mapping (semantic key to actual team state): ${JSON.stringify(r.states)}.
 Session directory: ${JSON.stringify(r.path)}. Use the isolated worktree ${JSON.stringify(j.workspace!.path)}, branch ${j.workspace!.branch}, baseline ${j.workspace!.baseline}, for this ticket's code, Git operations and project checks; preserve the shared root checkout.`;
 }

@@ -1,3 +1,5 @@
+import { execFileSync } from "node:child_process";
+import { writeFileSync } from "node:fs";
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -162,4 +164,55 @@ test("master can cancel an already running turn by command ID", async (t) => {
     threadId: "thread-2",
     outcome: "interrupted",
   });
+});
+
+test("worker reads the ticket worktree HEAD and detects uncommitted files", async (t) => {
+  const { master, workerOptions, repository } = fixture(t);
+  const tree = join(repository, ".symphony/worktrees/eng-1");
+  mkdirSync(tree, { recursive: true });
+  const git = (...args: string[]) =>
+    execFileSync("git", ["-C", tree, ...args], { encoding: "utf8" }).trim();
+  git("init", "-q");
+  git(
+    "-c",
+    "user.name=Test",
+    "-c",
+    "user.email=test@example.com",
+    "commit",
+    "--allow-empty",
+    "-qm",
+    "initial",
+  );
+  const head = git("rev-parse", "HEAD");
+  const { port } = await master.start();
+  const worker = new NodeWorker({
+    ...workerOptions,
+    masterUrl: `http://127.0.0.1:${port}`,
+    codex: {
+      failure: undefined,
+      run: async () => {
+        throw Error("unexpected agent");
+      },
+    },
+  });
+  await worker.pollOnce();
+  for (const clean of [true, false]) {
+    if (!clean) writeFileSync(join(tree, "untracked.txt"), "pending");
+    const check = master.dispatch("worker", `status-${clean}`, {
+      kind: "worktree-status",
+      repoId: "repo",
+      github: "example/repo",
+      branch: "master",
+      issueIdentifier: "ENG-1",
+    });
+    await worker.pollOnce();
+    const timer = setInterval(() => {
+      void worker.pollOnce().catch(() => {});
+    }, 10);
+    try {
+      assert.deepEqual(await check, { head, clean });
+    } finally {
+      clearInterval(timer);
+    }
+  }
 });

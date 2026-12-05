@@ -1313,6 +1313,30 @@ export class Machine {
       );
     }
   }
+  private async leadWorktreeStatus(r: Repo, job: Job) {
+    const node = this.jobNode(r, "execution", job);
+    if (node === this.localNode)
+      return this.githubFactory(r).worktreeStatus(job.workspace!.path);
+    if (!this.nodeTransport || !this.nodeReady(node)) return;
+    const key = `review_worktree_check:${job.id}`;
+    const id = this.store.get<string>(key) ?? randomUUID();
+    this.store.set(key, id);
+    try {
+      const status = await this.nodeTransport.dispatch(node, id, {
+        ...this.nodeRepository(r),
+        kind: "worktree-status",
+        issueIdentifier: job.identifier,
+      });
+      this.store.set(key, null);
+      this.nodeTransport.acknowledge(node, id);
+      return status;
+    } catch (error) {
+      if (error instanceof NodeUnavailableError) return;
+      this.store.set(key, null);
+      this.nodeTransport.acknowledge(node, id);
+      throw error;
+    }
+  }
   private async reviews(r: Repo, now: number) {
     if (this.dispatchStopped(r.id)) return;
     const issues = await this.linear.listIssues({
@@ -1338,7 +1362,8 @@ export class Machine {
         (this.skipIssue(issue) ||
           this.pendingTicketRecovery(issue.id) ||
           (execution &&
-            (this.hasNodeOperation(execution, "prepare") ||
+            (this.active.has(execution.id) ||
+              this.hasNodeOperation(execution, "prepare") ||
               this.hasNodeOperation(execution, "run"))))
       )
         continue;
@@ -1354,7 +1379,17 @@ export class Machine {
       const number = pending
         ? old.prNumber
         : (execution?.prNumber ?? (own ? Number(own[1]) : undefined));
-      if (!number) continue;
+      if (!number) {
+        if (execution?.workspace)
+          this.sync({
+            issueId: issue.id,
+            fromStates: [r.states.review],
+            state: r.states.todo,
+            comment:
+              "No delivery PR found. Push the ticket branch and link its PR before requesting review.",
+          });
+        continue;
+      }
       const git = this.githubFactory(r);
       const j = old ?? this.create(r, issue, "review");
       if (!pending) {
@@ -1375,6 +1410,23 @@ export class Machine {
           old.status !== "waiting"
         )
           continue;
+        if (execution?.workspace) {
+          const status = await this.leadWorktreeStatus(r, execution);
+          if (!status) continue;
+          if (
+            !status.clean ||
+            status.head !== pr.head ||
+            pr.branch !== execution.workspace.branch
+          ) {
+            this.sync({
+              issueId: issue.id,
+              fromStates: [r.states.review],
+              state: r.states.todo,
+              comment: `Delivery check for PR #${number}: Lead worktree ${status.clean ? "clean" : "has uncommitted changes"}, local HEAD ${status.head}; PR branch ${pr.branch} at ${pr.head}. Commit and push intended changes to ${execution.workspace.branch}, then verify CI before requesting review.`,
+            });
+            continue;
+          }
+        }
         if (pr.checks !== "success") {
           if (pr.checks === "failure")
             this.sync({
