@@ -21,6 +21,7 @@ import type { CallToolResult, Tool } from "@modelcontextprotocol/sdk/types.js";
 import { SharedAuthError } from "./recovery.js";
 
 export interface LinearIssue {
+  projectId?: string;
   id: string;
   identifier: string;
   title: string;
@@ -647,6 +648,9 @@ async function normalizeIssue(
   const prUrls = [...new Set(links.flatMap(extractPrUrls))];
   return {
     ...issueIdentity(issue),
+    ...(typeof issue.projectId === "string"
+      ? { projectId: issue.projectId }
+      : {}),
     title: requiredString(issue, "title"),
     description,
     state: stateName(issue),

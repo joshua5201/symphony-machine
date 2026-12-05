@@ -13,6 +13,10 @@ export type Job = {
   identifier: string;
   role: "execution" | "review" | "maintenance" | "merge";
   status: "running" | "waiting" | "blocked" | "done" | "failed";
+  node?: string;
+  nodeCwd?: string;
+  nodeCodexCommand?: string;
+  nodeOperation?: { id: string; kind: "prepare" | "run" | "cleanup" };
   threadId?: string;
   // Recovery evidence retained for executions created by the old phase runner.
   workerThreadId?: string;

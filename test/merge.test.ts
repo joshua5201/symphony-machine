@@ -3,17 +3,22 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
-import { loadConfig } from "../src/config.js";
+import { loadConfig, type Repo } from "../src/config.js";
 import { Machine } from "../src/machine.js";
 import { Store, type Job } from "../src/store.js";
 import type { LinearIssue } from "../src/linear.js";
 import type { PrInfo } from "../src/github.js";
+import { NodeUnavailableError } from "../src/node-transport.js";
 
 const issueTime = "2026-11-07T00:00:00.000Z";
 const prTime = "2026-11-07T00:01:00.000Z";
 type HealthStatus = "success" | "failure" | "pending" | "unknown";
 
-function setup(t: TestContext) {
+function setup(
+  t: TestContext,
+  siblings: Array<Partial<Repo>> = [],
+  nodeTransport?: ConstructorParameters<typeof Machine>[6],
+) {
   const dir = mkdtempSync(join(tmpdir(), "symphony-merge-test-"));
   const file = join(dir, "config.json");
   writeFileSync(
@@ -29,6 +34,11 @@ function setup(t: TestContext) {
           team: "ENG",
           project: "App",
         },
+        ...siblings.map((sibling) => ({
+          path: dir,
+          branch: "master",
+          ...sibling,
+        })),
       ],
     }),
   );
@@ -36,6 +46,7 @@ function setup(t: TestContext) {
   const repo = config.repositories[0];
   const store = new Store(join(dir, "state.sqlite"));
   const issues = new Map<string, LinearIssue>();
+  const issueProjects = new Map<string, string>();
   const prs = new Map<number, PrInfo>();
   const merges: Array<{ number: number; head: string }> = [];
   const cleanups: Array<{ workspace: Job["workspace"]; number: number }> = [];
@@ -45,6 +56,7 @@ function setup(t: TestContext) {
     comment?: string;
   }> = [];
   const plans: Array<any> = [];
+  const createdIssues: LinearIssue[] = [];
   const state = {
     now: 1_000_000,
     targetSha: "target-head",
@@ -68,10 +80,36 @@ function setup(t: TestContext) {
       assert(issues.has(id), `Unknown issue ${id}`);
       return structuredClone(issues.get(id)!);
     },
-    async listIssues(filter: { state?: string }) {
+    async listIssues(filter: { project?: string; state?: string }) {
       return [...issues.values()]
-        .filter((value) => !filter.state || value.state === filter.state)
+        .filter(
+          (value) =>
+            (!filter.project ||
+              issueProjects.get(value.id) === filter.project) &&
+            (!filter.state || value.state === filter.state),
+        )
         .map((value) => structuredClone(value));
+    },
+    async createIssue(input: {
+      project: string;
+      state: string;
+      title: string;
+      description: string;
+    }) {
+      const value: LinearIssue = {
+        ...input,
+        id: `repair-${createdIssues.length + 1}`,
+        identifier: `ENG-${100 + createdIssues.length}`,
+        url: "https://linear.app/example/issue/repair",
+        updatedAt: issueTime,
+        labels: [],
+        prUrls: [],
+        blockedBy: [],
+      };
+      createdIssues.push(value);
+      issues.set(value.id, value);
+      issueProjects.set(value.id, input.project);
+      return structuredClone(value);
     },
     async updateIssue(
       issueId: string,
@@ -127,6 +165,7 @@ function setup(t: TestContext) {
       } as any,
       () => {},
       () => github as any,
+      nodeTransport,
     );
   }
   let machine = createMachine();
@@ -139,24 +178,24 @@ function setup(t: TestContext) {
     rmSync(dir, { recursive: true, force: true });
   });
 
-  function candidate(id = "one", number = 1) {
+  function candidate(id = "one", number = 1, owner = repo) {
     const issue: LinearIssue = {
       id,
       identifier: `ENG-${number}`,
       title: `Approved ${id}`,
       description: "Accepted requirements",
-      state: repo.states.ready_to_merge,
+      state: owner.states.ready_to_merge,
       url: `https://linear.app/example/issue/ENG-${number}`,
       labels: [],
       updatedAt: issueTime,
       blockedBy: [],
-      prUrls: [`https://github.com/owner/app/pull/${number}`],
+      prUrls: [`https://github.com/${owner.github}/pull/${number}`],
     };
     const pr: PrInfo = {
       number,
       url: issue.prUrls[0],
       head: `reviewed-head-${number}`,
-      base: repo.branch,
+      base: owner.branch,
       branch: `symphony/eng-${number}`,
       state: "OPEN",
       draft: false,
@@ -167,7 +206,7 @@ function setup(t: TestContext) {
     };
     const execution: Job = {
       id: `execution-${id}`,
-      repo: repo.id,
+      repo: owner.id,
       issueId: id,
       identifier: issue.identifier,
       role: "execution",
@@ -183,7 +222,7 @@ function setup(t: TestContext) {
     };
     const review: Job = {
       id: `review-${id}`,
-      repo: repo.id,
+      repo: owner.id,
       issueId: id,
       identifier: issue.identifier,
       role: "review",
@@ -196,6 +235,7 @@ function setup(t: TestContext) {
       updatedAt: issueTime,
     };
     issues.set(id, issue);
+    issueProjects.set(id, owner.project);
     prs.set(number, pr);
     store.save(execution);
     store.save(review);
@@ -206,8 +246,10 @@ function setup(t: TestContext) {
     });
     return { issue, pr, execution, review };
   }
-  const merge = () => (machine as any).merge(repo, state.now) as Promise<void>;
-  const health = () => (machine as any).health(repo) as Promise<void>;
+  const merge = (owner = repo) =>
+    (machine as any).merge(owner, state.now) as Promise<void>;
+  const health = (owner = repo) =>
+    (machine as any).health(owner) as Promise<void>;
   const mergedNumbers = () => merges.map((value) => value.number);
   async function plan() {
     await merge();
@@ -227,12 +269,13 @@ function setup(t: TestContext) {
     cleanups,
     linearWrites,
     plans,
+    createdIssues,
     candidate,
     merge,
     health,
     plan,
-    restart() {
-      machine = createMachine(machine.config);
+    restart(currentConfig = machine.config) {
+      machine = createMachine(currentConfig);
       machine.recover();
     },
   };
@@ -726,4 +769,153 @@ test("a separately planned CI repair can unblock a failed target inside an activ
     3,
     "the original normal plan resumes without replanning",
   );
+});
+
+test("projects sharing a branch admit one fixed group and share its CI observation across restart", async (t) => {
+  const f = setup(t, [
+    { id: "library", github: "OWNER/APP", project: "Library", team: "LIB" },
+  ]);
+  const sibling = f.machine.config.repositories[1];
+  sibling.states.ready_to_merge = "Approved in Library";
+  f.machine.config.maintenance.enabled = false;
+  const start = f.state.now;
+  f.candidate("library-first", 1, sibling);
+  f.candidate("app-second", 2);
+  await f.machine.tick(start);
+  await f.machine.drain();
+  assert.equal(
+    f.state.targetReads,
+    1,
+    "the first poll reads their target once",
+  );
+  assert.equal(f.plans.length, 1);
+  assert.match(f.plans[0].prompt, /"issueId":"library-first"/);
+  assert.match(f.plans[0].prompt, /"issueId":"app-second"/);
+  await f.merge();
+  assert.deepEqual(f.mergedNumbers(), [1]);
+
+  const reordered = structuredClone(f.machine.config);
+  reordered.repositories.reverse();
+  f.restart(reordered);
+  f.state.now = start + 60_000;
+  f.state.targetHealth = "success";
+  await f.health(sibling);
+  await f.merge(sibling);
+  assert.deepEqual(f.mergedNumbers(), [1]);
+  f.state.now = start + 6 * 60_000;
+  await f.merge(sibling);
+  assert.deepEqual(f.mergedNumbers(), [1, 2]);
+  assert.equal(f.plans.length, 1);
+});
+
+test("a failed shared target keeps one repair issue while project order changes", async (t) => {
+  const f = setup(t, [
+    { id: "library", github: "owner/app", project: "Library", team: "LIB" },
+  ]);
+  const sibling = f.machine.config.repositories[1];
+  f.machine.config.maintenance.enabled = false;
+  f.state.targetHealth = "failure";
+  f.candidate("library-ordinary", 1, sibling);
+  await f.machine.tick(f.state.now);
+  await f.machine.drain();
+  assert.equal(f.createdIssues.length, 1);
+  const repairId = f.createdIssues[0].id;
+
+  const reordered = structuredClone(f.machine.config);
+  reordered.repositories.reverse();
+  f.restart(reordered);
+  f.state.now += 60_000;
+  await f.health(sibling);
+  assert.equal(f.createdIssues.length, 1);
+
+  const repair = f.candidate(repairId, 2);
+  await f.merge(sibling);
+  await f.machine.drain();
+  assert.match(f.plans.at(-1).prompt, /"issueId":"repair-1"/);
+  await f.merge(sibling);
+  assert.deepEqual(f.mergedNumbers(), [repair.pr.number]);
+});
+
+test("adding a second project preserves an existing target observation", async (t) => {
+  const f = setup(t);
+  const start = f.state.now;
+  f.candidate("first", 1);
+  f.candidate("second", 2);
+  await f.plan();
+  await f.merge();
+  assert.deepEqual(f.mergedNumbers(), [1]);
+
+  const expanded = structuredClone(f.machine.config);
+  const sibling = {
+    ...expanded.repositories[0],
+    id: "library",
+    project: "Library",
+  };
+  expanded.repositories.unshift(sibling);
+  f.restart(expanded);
+  f.state.targetHealth = "success";
+  f.state.now = start + 60_000;
+  await f.health(sibling);
+  await f.merge(sibling);
+  assert.deepEqual(f.mergedNumbers(), [1]);
+  f.state.now = start + 6 * 60_000;
+  await f.merge(sibling);
+  assert.deepEqual(f.mergedNumbers(), [1, 2]);
+  assert.equal(f.plans.length, 1);
+});
+
+test("a disconnected merge resumes the original operation before admitting any later merge", async (t) => {
+  const operations: Array<{ node: string; id: string; existingOnly: boolean }> =
+    [];
+  let dispatched: string | undefined;
+  const f = setup(t, [], {
+    status: () => ({ online: true }),
+    hasCommand: (node: string, id: string) =>
+      node === "runner-a" && id === dispatched,
+    acknowledge() {},
+    async dispatch(node: string, id: string, command: any, options: any) {
+      if (command.kind === "run") {
+        return {
+          outcome: "completed",
+          result: {
+            decision: "done",
+            issueIds: ["first", "second"],
+            summary: "Plan",
+          },
+        };
+      }
+      assert.equal(command.kind, "merge");
+      assert.equal(command.prNumber, 1);
+      operations.push({
+        node,
+        id,
+        existingOnly: options?.existingOnly === true,
+      });
+      if (!options?.existingOnly) {
+        dispatched = id;
+        throw new NodeUnavailableError("Disconnected after claim");
+      }
+      f.prs.get(1)!.state = "MERGED";
+      f.state.targetSha = "target-after-remote-merge";
+      f.state.targetHealth = "pending";
+    },
+  } as any);
+  f.repo.nodes = { merge: "runner-a" };
+  const first = f.candidate("first", 1);
+  f.candidate("second", 2);
+  await f.plan();
+  await f.merge();
+  assert.equal(operations.length, 1);
+  first.issue.state = f.repo.states.done;
+
+  const moved = structuredClone(f.machine.config);
+  moved.repositories[0].nodes = { merge: "runner-b" };
+  f.restart(moved);
+  await f.merge(moved.repositories[0]);
+  await f.merge(moved.repositories[0]);
+  assert.deepEqual(operations, [
+    { node: "runner-a", id: dispatched, existingOnly: false },
+    { node: "runner-a", id: dispatched, existingOnly: true },
+  ]);
+  assert.equal(f.prs.get(2)!.state, "OPEN");
 });

@@ -12,6 +12,11 @@ import {
 import { type GitHub, type PrInfo } from "../src/github.js";
 import { type LinearClient, type LinearIssue } from "../src/linear.js";
 import { Machine } from "../src/machine.js";
+import {
+  NodeUnavailableError,
+  type NodeCommand,
+  type NodeTransport,
+} from "../src/node-transport.js";
 import { SharedAuthError } from "../src/recovery.js";
 import { Store, type Job } from "../src/store.js";
 import { maintenanceDirections } from "../src/maintenance.js";
@@ -212,10 +217,200 @@ class FakeGitHub {
   }
 }
 
+class FakeNodes {
+  offline = new Set<string>();
+  commands = new Map<string, { node: string; command: NodeCommand }>();
+  runs: {
+    node: string;
+    id: string;
+    command: Extract<NodeCommand, { kind: "run" }>;
+  }[] = [];
+  completed = new Map<string, RunResult>();
+  cancellations = new Set<string>();
+  cleanups: { node: string; prNumber: number }[] = [];
+  private waiters = new Map<
+    string,
+    {
+      resolve: (result: RunResult) => void;
+      reject: (error: Error) => void;
+    }
+  >();
+
+  status(node: string) {
+    return { online: !this.offline.has(node) };
+  }
+  hasCommand(_node: string, id: string) {
+    return this.commands.has(id);
+  }
+  acknowledge(_node: string, id: string) {
+    this.commands.delete(id);
+  }
+  cancel(_node: string, id: string) {
+    if (!this.completed.has(id)) this.cancellations.add(id);
+  }
+  disconnect(node: string) {
+    this.offline.add(node);
+    for (const [id, waiter] of this.waiters) {
+      if (this.commands.get(id)?.node !== node) continue;
+      waiter.reject(new NodeUnavailableError("Node disconnected"));
+      this.waiters.delete(id);
+    }
+  }
+  finish(id: string, result: Omit<RunResult, "threadId">) {
+    const command = this.runs.find((run) => run.id === id)!.command;
+    const response = {
+      ...result,
+      threadId: command.input.threadId ?? `thread-${id}`,
+    };
+    this.completed.set(id, response);
+    this.waiters.get(id)?.resolve(response);
+    this.waiters.delete(id);
+  }
+  async dispatch(
+    node: string,
+    id: string,
+    command: NodeCommand,
+    options?: {
+      onThread?: (id: string, cwd: string, command: string) => void;
+      signal?: AbortSignal;
+    },
+  ) {
+    if (this.offline.has(node))
+      throw new NodeUnavailableError("Node disconnected");
+    const pending = this.commands.get(id);
+    if (!pending) {
+      this.commands.set(id, { node, command });
+      if (command.kind === "run") this.runs.push({ node, id, command });
+      if (command.kind === "cleanup")
+        this.cleanups.push({ node, prNumber: command.prNumber });
+    }
+    const input = pending?.command ?? command;
+    if (input.kind === "prepare")
+      return {
+        path: `/node/${node}/worktrees/${input.issueIdentifier}`,
+        branch: `symphony/${input.issueIdentifier.toLowerCase()}`,
+        baseline: "base-sha",
+      };
+    if (input.kind !== "run") return;
+    options?.onThread?.(
+      input.input.threadId ?? `thread-${id}`,
+      `/node/${node}/repo`,
+      "/opt/node/codex",
+    );
+    if (this.completed.has(id)) return this.completed.get(id);
+    if (this.cancellations.has(id) || options?.signal?.aborted) {
+      this.finish(id, { outcome: "interrupted" });
+      return this.completed.get(id);
+    }
+    return new Promise<RunResult>((resolve, reject) => {
+      this.waiters.set(id, { resolve, reject });
+      options?.signal?.addEventListener(
+        "abort",
+        () => this.finish(id, { outcome: "interrupted" }),
+        { once: true },
+      );
+    });
+  }
+}
+
+test("lost lead connection reconciles the original work before review and cleans up on the lead node", async (t) => {
+  const nodes = new FakeNodes();
+  const task = issue(1);
+  const f = await fixture(t, [task], [], nodes);
+  const repo = f.config.repositories[0];
+  repo.nodes = { lead: "mac-worker", review: "linux-worker" };
+  const now = Date.now();
+
+  await f.machine.tick(now);
+  await until(() => nodes.runs.length === 1);
+  const lead = nodes.runs[0];
+  const remoteWorktree = "/node/mac-worker/worktrees/ENG-1";
+  assert.equal(lead.node, "mac-worker");
+  assert.equal(lead.command.paths.workspace, remoteWorktree);
+  assert.equal(f.store.jobs()[0].workspace?.path, remoteWorktree);
+  assert.deepEqual(f.github.prepares, []);
+  assert.deepEqual(f.codex.runs, []);
+  const ticket = f.machine.dashboard().projects[0].tickets[0];
+  assert.equal(ticket.resumeNode, "mac-worker");
+  assert.equal(
+    ticket.resumeCommand,
+    `/opt/node/codex resume thread-${lead.id} --cd /node/mac-worker/repo --add-dir ${remoteWorktree}`,
+  );
+
+  nodes.disconnect("mac-worker");
+  await f.machine.drain();
+  f.restart();
+  f.linear.issues.get(task.id)!.state = repo.states.review;
+  f.linear.issues.get(task.id)!.prUrls = [pr(1).url];
+  f.github.prs.set(1, pr(1));
+  nodes.finish(lead.id, { outcome: "completed", text: "Ready for review" });
+
+  await f.machine.tick(now + 2_000);
+  assert.equal(nodes.runs.length, 1);
+  assert.equal(f.store.jobs()[0].status, "waiting");
+  nodes.offline.delete("mac-worker");
+  await f.machine.tick(now + 4_000);
+  await f.machine.drain();
+  assert.equal(nodes.runs.length, 1, "reconnect retrieves the original result");
+  assert.equal(f.store.jobs()[0].status, "done");
+  assert.equal(f.store.jobs()[0].prNumber, 1);
+
+  await f.machine.tick(now + 6_000);
+  await until(() => nodes.runs.length === 2);
+  assert.equal(nodes.runs[1].node, "linux-worker");
+  nodes.finish(nodes.runs[1].id, {
+    outcome: "completed",
+    result: { decision: "ready_to_merge", summary: "Review complete" },
+  });
+  await f.machine.drain();
+  assert.equal(f.linear.issues.get(task.id)!.state, repo.states.ready_to_merge);
+  f.github.prs.get(1)!.state = "MERGED";
+  f.linear.issues.get(task.id)!.state = repo.states.done;
+  await f.machine.tick(now + 8_000);
+  assert.deepEqual(nodes.cleanups, [{ node: "mac-worker", prNumber: 1 }]);
+  assert.deepEqual(f.github.cleanups, []);
+});
+
+test("pause cancels a detached remote turn before another turn resumes its thread", async (t) => {
+  const nodes = new FakeNodes();
+  const task = issue(1);
+  const f = await fixture(t, [task], [], nodes);
+  const repo = f.config.repositories[0];
+  repo.nodes = { lead: "worker" };
+  nodes.offline.add("worker");
+  const now = Date.now();
+  await f.machine.tick(now);
+  assert.deepEqual(f.store.jobs(), [], "offline worker claims no new ticket");
+
+  nodes.offline.delete("worker");
+  await f.machine.tick(now + 2_000);
+  await until(() => nodes.runs.length === 1);
+  const first = nodes.runs[0];
+  f.linear.issues.get(task.id)!.state = repo.states.in_progress;
+  nodes.disconnect("worker");
+  await f.machine.drain();
+  f.store.setPaused("all", true);
+
+  await f.machine.tick(now + 4_000);
+  assert.deepEqual([...nodes.cancellations], [first.id]);
+  assert.equal(nodes.runs.length, 1);
+  nodes.offline.delete("worker");
+  f.machine.setPaused("all", false);
+  await f.machine.tick(now + 6_000);
+  await f.machine.drain();
+  assert.equal(nodes.runs.length, 1);
+
+  await f.machine.tick(now + 8_000);
+  await until(() => nodes.runs.length === 2);
+  assert.notEqual(nodes.runs[1].id, first.id);
+  assert.equal(nodes.runs[1].command.input.threadId, `thread-${first.id}`);
+});
+
 async function fixture(
   t: TestContext,
   issues: ScopedIssue[] = [],
   additionalRepositories: { id: string; team: string; project: string }[] = [],
+  nodes?: FakeNodes,
 ) {
   const directory = await mkdtemp(join(tmpdir(), "symphony-machine-"));
   const configPath = join(directory, "config.json");
@@ -287,6 +482,7 @@ async function fixture(
       codex as unknown as CodexRunner,
       (event, details) => logs.push({ event, details }),
       (repo) => githubFor(repo.id) as unknown as GitHub,
+      nodes as unknown as NodeTransport | undefined,
     );
   let machine = makeMachine();
   t.after(async () => {
@@ -561,6 +757,33 @@ test("dependencies require Done plus a PR merged into its configured target or e
   );
   f.github.prs.set(1, pr(1, { state: "MERGED" }));
   assert.equal(await f.machine.dependenciesReady(dependent, repo), true);
+});
+
+test("a dependency on another project in the same repository uses that project's Done mapping", async (t) => {
+  const dependency = issue(1, {
+    state: "Delivered",
+    projectId: "iOS",
+    prUrls: [pr(1).url],
+  });
+  const dependent = issue(2, {
+    blockedBy: [
+      {
+        id: dependency.id,
+        identifier: dependency.identifier,
+        state: dependency.state,
+      },
+    ],
+  });
+  const f = await fixture(
+    t,
+    [dependency, dependent],
+    [{ id: "ios", team: "Demo", project: "iOS" }],
+  );
+  const [android, ios] = f.config.repositories;
+  ios.github = android.github;
+  ios.states.done = "Delivered";
+  f.githubFor("ios").prs.set(1, pr(1, { state: "MERGED" }));
+  assert.equal(await f.machine.dependenciesReady(dependent, android), true);
 });
 
 test("no-auto-pickup reserves Todo and interrupted work for the owner until removed", async (t) => {

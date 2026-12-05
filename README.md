@@ -42,7 +42,7 @@ Keep this checkout at a stable path: the installer links its skills and workflow
 Edit the gitignored `symphony.yaml`, using the [annotated example](symphony.example.yaml):
 
 - Set `repositories[].path`, `github`, `branch` (`main` or `master`), and `remote` to match your local checkout and GitHub repository.
-- Set `team` and `project` to the Linear team/project IDs. Each project maps to one repository.
+- Set `team` and `project` to the Linear team/project IDs. Each project maps to one repository. Multiple projects may share a repository and target branch. Optional static node assignments route each project’s Lead, review and merge stages. See [static runner nodes](docs/operations.md#static-runner-nodes).
 - Map `states` to your team's existing states, including `Ready to merge`, and create the `needs-human`, `no-auto-pickup`, and `new-session` labels if missing. See the [Linear interface contract](agents/workflows/LINEAR-CONTRACT.md#statuses) for their meanings.
 - Set `required_workflows` to your target-branch CI workflow names or file paths.
 - Configure the Linear–GitHub integration to move linked issues to Done after merge. Symphony does not set Done itself.

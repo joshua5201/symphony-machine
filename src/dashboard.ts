@@ -12,14 +12,10 @@ export type DashboardTicket = {
   mode: "Direct" | "Delegated" | null;
   role: "execution" | "review" | null;
   agentStatus: Job["status"] | null;
+  resumeNode?: string | null;
   resumeCommand: string | null;
   column:
-    | "todo"
-    | "in_progress"
-    | "review"
-    | "ready_to_merge"
-    | "blocked"
-    | "done";
+    "todo" | "in_progress" | "review" | "ready_to_merge" | "blocked" | "done";
   state: string | null;
   needsHumanReview: boolean;
   noAutoPickupLabel: string | null;
@@ -41,6 +37,10 @@ export type DashboardSnapshot = {
     id: string;
     name: string;
     repository: string;
+    nodes?: Record<
+      "lead" | "review" | "merge",
+      { slug: string; online: boolean }
+    >;
     paused: boolean;
     auth?: AuthHold;
     effectivePaused: boolean;
