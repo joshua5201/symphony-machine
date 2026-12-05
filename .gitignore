@@ -4,6 +4,7 @@ dist/
 .env.*
 !.env.example
 symphony.yaml
+worker.yaml
 .symphony/
 *.sqlite*
 *.log

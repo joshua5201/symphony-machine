@@ -12,7 +12,7 @@ import {
 import { resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { execFileSync } from "node:child_process";
-import { loadConfig, gitConfig } from "./config.js";
+import { loadConfig, gitConfig, loadWorkerConfig } from "./config.js";
 import { GitHub } from "./github.js";
 import { Store, type AuthHold } from "./store.js";
 import { LinearClient } from "./linear.js";
@@ -20,6 +20,10 @@ import { CodexRunner } from "./codex.js";
 import { Machine } from "./machine.js";
 import { executionSkill } from "./prompts.js";
 import { startDashboard } from "./dashboard.js";
+
+import { targetStateId } from "./targets.js";
+import { NodeTransport } from "./node-transport.js";
+import { NodeWorker } from "./node-worker.js";
 
 const args = process.argv.slice(2);
 const command = args[0] ?? "help";
@@ -29,14 +33,108 @@ const option = (name: string, fallback: string) => {
   if (!args[i + 1]) throw new Error(`Missing ${name} value`);
   return args[i + 1];
 };
+function acquireLock(directory: string) {
+  const lock = resolve(directory, "runner.lock");
+  const create = () => {
+    const fd = openSync(lock, "wx", 0o600);
+    try {
+      writeFileSync(fd, String(process.pid));
+    } finally {
+      closeSync(fd);
+    }
+  };
+  try {
+    create();
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    const pid = Number(readFileSync(lock, "utf8"));
+    try {
+      process.kill(pid, 0);
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== "ESRCH") throw e;
+      unlinkSync(lock);
+      create();
+      return () => unlinkSync(lock);
+    }
+    throw new Error(
+      `Runner already active (PID ${pid}); use the existing tmux process`,
+    );
+  }
+  return () => unlinkSync(lock);
+}
+
+async function checkAgent(runner: CodexRunner, linearServer: string) {
+  await runner.start();
+  const servers = await runner.mcpStatus();
+  if (!servers.some((s) => s.name === linearServer && s.toolCount > 0))
+    throw new Error(
+      `Codex MCP server ${linearServer} is unavailable. Run codex mcp add/login as documented.`,
+    );
+}
+
+async function work(file: string) {
+  const c = loadWorkerConfig(file);
+  mkdirSync(c.data_dir, { recursive: true, mode: 0o700 });
+  const releaseLock = acquireLock(c.data_dir);
+  const codex = new CodexRunner({
+    command: c.codex.command,
+    args: c.codex.args,
+  });
+  const stop = new AbortController();
+  const interrupt = new AbortController();
+  const onStop = () => {
+    if (stop.signal.aborted) interrupt.abort();
+    else stop.abort();
+  };
+  process.on("SIGINT", onStop);
+  process.on("SIGTERM", onStop);
+  try {
+    for (const repo of Object.values(c.repositories)) {
+      execFileSync("git", ["-C", repo.path, "rev-parse", "--show-toplevel"], {
+        stdio: "ignore",
+      });
+    }
+    readFileSync(c.codex.workflow, "utf8");
+    readFileSync(executionSkill.path, "utf8");
+    await checkAgent(codex, c.codex.linear_mcp_server);
+    let lastError = "";
+    const worker = new NodeWorker({
+      onError: (error) => {
+        const message =
+          error instanceof Error ? error.message : "Worker connection failed";
+        if (message !== lastError) console.error(message);
+        lastError = message;
+      },
+      masterUrl: c.master_url,
+      resumeCommand: c.codex.command,
+      nodeId: c.slug,
+      token: c.key,
+      dataDir: c.data_dir,
+      repositories: c.repositories,
+      codex,
+      workflow: c.codex.workflow,
+    });
+    console.log(`Runner ${c.slug} polling master. Ctrl+C drains current work.`);
+    await worker.run(stop.signal, interrupt.signal);
+  } finally {
+    process.removeListener("SIGINT", onStop);
+    process.removeListener("SIGTERM", onStop);
+    await codex.close();
+    releaseLock();
+  }
+}
+
 async function main() {
   if (command === "help" || args.includes("--help")) {
     console.log(
-      `Symphony Machine — personal foreground runner\n\n  npm start -- run --config symphony.yaml\n  npm start -- doctor --config symphony.yaml\n  npm start -- linear-login --config symphony.yaml\n  npm start -- status --config symphony.yaml\n  npm start -- pause|resume --repo all --config symphony.yaml\n  npm start -- pause|resume --maintenance --config symphony.yaml\n  npm start -- retry --issue TEAM-123 --config symphony.yaml\n\nFirst Ctrl+C drains active work. Second Ctrl+C interrupts and saves resumable state.\nPolling, merge timing, concurrency and maintenance settings reload automatically; other changes need restart.`,
+      `Symphony Machine — personal foreground runner\n\n  npm start -- run --config symphony.yaml\n  npm start -- worker --config worker.yaml\n  npm start -- doctor --config symphony.yaml\n  npm start -- linear-login --config symphony.yaml\n  npm start -- status --config symphony.yaml\n  npm start -- pause|resume --repo all --config symphony.yaml\n  npm start -- pause|resume --maintenance --config symphony.yaml\n  npm start -- retry --issue TEAM-123 --config symphony.yaml\n\nFirst Ctrl+C drains active work. Second Ctrl+C interrupts and saves resumable state.\nPolling, merge timing, concurrency and maintenance settings reload automatically; other changes need restart.`,
     );
     return;
   }
-  const file = resolve(option("--config", "symphony.yaml"));
+  const file = resolve(
+    option("--config", command === "worker" ? "worker.yaml" : "symphony.yaml"),
+  );
+  if (command === "worker") return work(file);
   let config = loadConfig(file);
   mkdirSync(config.data_dir, { recursive: true, mode: 0o700 });
   const log = (event: string, details?: unknown) => {
@@ -79,7 +177,7 @@ async function main() {
             id: r.id,
             paused: store.get(`pause:${r.id}`) ?? false,
             auth: store.get<AuthHold>(`auth:${r.id}`) ?? undefined,
-            health: store.get(`health:${r.id}`),
+            health: store.get(`health:${targetStateId(config, r, store)}`),
           })),
           jobs: store.jobs(),
           pendingSync: (store.get<unknown[]>("outbox") ?? []).length,
@@ -158,34 +256,8 @@ async function main() {
   }
   if (command !== "run" && command !== "doctor")
     throw new Error(`Unknown command ${command}`);
-  const lock = resolve(config.data_dir, "runner.lock");
-  let ownsLock = false;
-  if (command === "run") {
-    try {
-      const fd = openSync(lock, "wx", 0o600);
-      writeFileSync(fd, String(process.pid));
-      closeSync(fd);
-      ownsLock = true;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-      const pid = Number(readFileSync(lock, "utf8"));
-      let alive = true;
-      try {
-        process.kill(pid, 0);
-      } catch (e) {
-        if ((e as NodeJS.ErrnoException).code === "ESRCH") alive = false;
-      }
-      if (alive)
-        throw new Error(
-          `Runner already active (PID ${pid}); use the existing tmux process`,
-        );
-      unlinkSync(lock);
-      const fd = openSync(lock, "wx", 0o600);
-      writeFileSync(fd, String(process.pid));
-      closeSync(fd);
-      ownsLock = true;
-    }
-  }
+  const releaseLock =
+    command === "run" ? acquireLock(config.data_dir) : undefined;
   const runner = new CodexRunner({
     command: config.codex.command,
     args: config.codex.args,
@@ -212,6 +284,7 @@ async function main() {
       });
     },
   });
+  let transport: NodeTransport | undefined;
   let machine: Machine | undefined;
   let dashboard: Awaited<ReturnType<typeof startDashboard>> | undefined;
   let stop = false;
@@ -248,24 +321,39 @@ async function main() {
         await linear.listIssues({ team: r.team, project: r.project, state });
       }
     }
-    await runner.start();
-    // Check the independent agent MCP configuration, not the Desktop session.
-    const servers = await runner.mcpStatus();
-    if (
-      !servers.some(
-        (s) => s.name === config.codex.linear_mcp_server && s.toolCount > 0,
-      )
-    )
-      throw new Error(
-        `Codex MCP server ${config.codex.linear_mcp_server} is unavailable. Run codex mcp add/login as documented.`,
-      );
+    await checkAgent(runner, config.codex.linear_mcp_server);
     if (command === "doctor") {
       console.log(
         "Ready: configured GitHub workflows verified, Todo/review/ready-to-merge issues parsed, Codex ChatGPT OAuth active, controller Linear MCP and Codex Linear MCP connected. No agent turn or repository mutation was started.",
       );
       return;
     }
-    machine = new Machine(config, store, linear, runner, log);
+    if (config.master?.nodes.length) {
+      const { host, port, nodes } = config.master;
+      transport = new NodeTransport({
+        path: resolve(config.data_dir, "state.sqlite"),
+        host,
+        port,
+        nodes: nodes.map((n) => ({
+          id: n.slug,
+          token: n.key,
+          repositories: config.repositories
+            .filter((r) => Object.values(r.nodes ?? {}).includes(n.slug))
+            .map((r) => r.id),
+        })),
+      });
+      await transport.start();
+      log("node_listener_started", { host, port });
+    }
+    machine = new Machine(
+      config,
+      store,
+      linear,
+      runner,
+      log,
+      undefined,
+      transport,
+    );
     machine.recover();
     process.on("SIGINT", onSignal);
     process.on("SIGTERM", onSignal);
@@ -322,8 +410,9 @@ async function main() {
     }
     await dashboard?.close();
     await linear.close();
+    await transport?.close();
     store.close();
-    if (ownsLock) unlinkSync(lock);
+    releaseLock?.();
   }
 }
 main().catch((error) => {

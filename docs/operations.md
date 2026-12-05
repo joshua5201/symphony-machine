@@ -124,3 +124,52 @@ npm run build
 ```
 
 Tests use fake external services, temporary Git repositories, real SQLite, and loopback MCP/OAuth interactions. They do not create Linear tickets or push/merge GitHub PRs. Restricted environments must allow loopback sockets for the integration tests.
+
+## Static runner nodes
+
+An existing Mac installation can continue using the same command, YAML, data directory, checkout and sessions after a normal operator-initiated restart. The master provides an embedded runner. Omitting `master` and all stage assignments keeps every stage local. No worker listener starts in that configuration.
+
+For a Linux master and an additional Mac node, put this in the master's private `symphony.yaml`. Use an address on the trusted LAN for the worker listener. The dashboard has its own bind setting.
+
+```yaml
+master:
+  slug: linux
+  host: 192.168.1.10
+  port: 4311
+  nodes:
+    - { slug: mac, key: REPLACE_WITH_PRIVATE_RANDOM_KEY }
+repositories:
+  - id: tracker-android
+    team: TEAM-ID
+    project: ANDROID-PROJECT-ID
+    github: OWNER/KhinSangFitTracker
+    path: ~/projects/KhinSangFitTracker
+    branch: main
+    nodes: { lead: linux, review: linux, merge: linux }
+  - id: tracker-ios
+    team: TEAM-ID
+    project: IOS-PROJECT-ID
+    github: OWNER/KhinSangFitTracker
+    path: ~/projects/KhinSangFitTracker
+    branch: main
+    nodes: { lead: mac, review: linux, merge: linux }
+```
+
+A missing stage assignment defaults to the embedded runner. Each project has a unique configuration ID and Linear team/project mapping. Each project keeps a checkout accessible to the master for GitHub checks and maintenance. A shared target uses one merge node, one required workflow policy and one merge order. Keep per-project concurrency and pause settings on the master. Scheduled maintenance runs on the master. A new shared-target CI repair ticket goes to the first eligible auto-merge project in configuration order when available.
+
+On the Mac create a private `worker.yaml`. Use the matching project configuration ID and the checkout path on this machine:
+
+```yaml
+master_url: http://192.168.1.10:4311
+slug: mac
+key: REPLACE_WITH_PRIVATE_RANDOM_KEY
+repositories:
+  tracker-ios:
+    path: ~/projects/KhinSangFitTracker
+```
+
+Install the agent assets, configure the node's own Codex, agent Linear MCP, git and gh credentials, and start `npm start -- worker --config worker.yaml` in the foreground or tmux. Keep both private configuration files outside version control. The opaque key authenticates that node on each request. Use this listener only on the trusted LAN or an encrypted private network. Plain HTTP carries the credential in transit. Changing slugs, keys or routing requires an operator-initiated restart.
+
+The master owns Linear polling, dispatch, merge order, SQLite and dashboard controls. The worker initiates connections and keeps its checkout, Codex sessions and pending turn results locally. If disconnected, it can finish its current turn and deliver the result after reconnection. Stage assignments are static. An offline node's work waits for it. Keep the worker data directory with the checkout and Codex sessions. The local journal identifies which commands this installation accepted. Replacing it allows new work under the same slug and key, but outstanding results from the old installation require its journal. Existing worktrees and sessions stay pinned to their original node. Drain outstanding merges before removing a project mapping. For a worker credential failure, restore that service login on the affected node and restart the worker if its Codex process exited.
+
+For the later master cutover, first let the old Mac master finish the Todo backlog and drain active turns and merge observations. Stop that master before enabling pickup on another host. Keep the stopped installation and its data directory available for rollback. Moving a live SQLite database or resuming a Mac-local Codex thread on Linux is outside this switch. Configure and authorize the Linux checkout and test its configuration with `doctor` before starting pickup.

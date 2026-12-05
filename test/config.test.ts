@@ -86,3 +86,37 @@ test("worktrees default inside each repository while explicit roots retain confi
     cooldown_minutes: 2,
   });
 });
+
+test("project routes use configured node identities and one policy for a shared target", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "symphony-routes-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const file = join(directory, "master.json");
+  const master = {
+    slug: "linux",
+    nodes: [{ slug: "mac", key: "example-key" }],
+  };
+  const common = {
+    path: ".",
+    github: "example/tracker",
+    branch: "main",
+    team: "Demo",
+  };
+  const android = { ...common, id: "android", project: "Android" };
+  const ios = {
+    ...common,
+    id: "ios",
+    project: "iOS",
+    nodes: { lead: "mac", merge: "linux" },
+  };
+  const write = (second: typeof ios) =>
+    writeFile(
+      file,
+      JSON.stringify({ master, repositories: [android, second] }),
+    );
+  await write(ios);
+  assert.equal(loadConfig(file).repositories[1].nodes?.lead, "mac");
+  await write({ ...ios, nodes: { ...ios.nodes, lead: "missing" } });
+  assert.throws(() => loadConfig(file), /Unknown node missing/);
+  await write({ ...ios, nodes: { ...ios.nodes, merge: "mac" } });
+  assert.throws(() => loadConfig(file), /same merge node/);
+});

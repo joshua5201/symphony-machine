@@ -1,4 +1,4 @@
-# Copy to symphony.yaml (gitignored). All credentials stay in external login stores.
+# Copy to symphony.yaml (gitignored). GitHub, Linear and Codex use their existing login stores.
 data_dir: ~/.local/state/symphony-machine
 
 # Bind settings are local configuration; keep personal IPs/domains in symphony.yaml.
@@ -6,6 +6,14 @@ dashboard:
   enabled: true
   host: 127.0.0.1 # Use 0.0.0.0 for direct LAN access; restart after changes.
   port: 4310
+
+# Optional static nodes. The master always provides its own embedded runner.
+# master:
+#   slug: linux
+#   host: 127.0.0.1 # Bind a trusted LAN interface for remote workers.
+#   port: 4311
+#   nodes:
+#     - { slug: mac, key: REPLACE_WITH_PRIVATE_RANDOM_KEY }
 
 linear:
   url: https://mcp.linear.app/mcp
@@ -51,6 +59,7 @@ repositories:
     remote: origin
     team: YOUR-LINEAR-TEAM-ID
     project: YOUR-LINEAR-PROJECT-ID
+    # nodes: { lead: mac, review: linux, merge: linux }
     # Worktrees default to <path>/.symphony/worktrees; sessions start at <path>.
     auto_merge: true
     concurrency:
