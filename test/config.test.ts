@@ -87,27 +87,27 @@ test("worktrees default inside each repository while explicit roots retain confi
   });
 });
 
-test("target CI initialization delay is an opt-in positive number of seconds", async (t) => {
+test("CI initialization delays are opt-in positive numbers of seconds", async (t) => {
   const directory = await mkdtemp(join(tmpdir(), "symphony-config-"));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const configPath = join(directory, "config.yaml");
   const repository = `repositories:\n  - id: app\n    path: .\n    github: demo/app\n    team: Demo\n    project: App\n`;
   await writeFile(configPath, repository);
-  assert.equal(
-    loadConfig(configPath).repositories[0].target_ci_init_delay_seconds,
-    undefined,
-  );
+  const defaults = loadConfig(configPath).repositories[0];
+  assert.equal(defaults.target_ci_init_delay_seconds, undefined);
+  assert.equal(defaults.pr_ci_init_delay_seconds, undefined);
   await writeFile(
     configPath,
-    `${repository}    target_ci_init_delay_seconds: 60\n`,
+    `${repository}    target_ci_init_delay_seconds: 60\n    pr_ci_init_delay_seconds: 30\n`,
   );
-  assert.equal(
-    loadConfig(configPath).repositories[0].target_ci_init_delay_seconds,
-    60,
-  );
-  await writeFile(
-    configPath,
-    `${repository}    target_ci_init_delay_seconds: 0\n`,
-  );
-  assert.throws(() => loadConfig(configPath), /target_ci_init_delay_seconds/);
+  const configured = loadConfig(configPath).repositories[0];
+  assert.equal(configured.target_ci_init_delay_seconds, 60);
+  assert.equal(configured.pr_ci_init_delay_seconds, 30);
+  for (const field of [
+    "target_ci_init_delay_seconds",
+    "pr_ci_init_delay_seconds",
+  ]) {
+    await writeFile(configPath, `${repository}    ${field}: 0\n`);
+    assert.throws(() => loadConfig(configPath), new RegExp(field));
+  }
 });

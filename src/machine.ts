@@ -2,7 +2,13 @@ import { randomUUID } from "node:crypto";
 import retry from "retry";
 import type { Config, Repo } from "./config.js";
 import { gitConfig, routing } from "./config.js";
-import { GitHub, type PrInfo, type TargetHealth } from "./github.js";
+import {
+  GitHub,
+  prChecksReady,
+  type PrCiInitialized,
+  type PrInfo,
+  type TargetHealth,
+} from "./github.js";
 import { CodexRunner, type RunInput, type RunResult } from "./codex.js";
 import type { LinearClient, LinearIssue } from "./linear.js";
 import { Store, type AuthHold, type Job } from "./store.js";
@@ -18,7 +24,7 @@ import {
   reviewPrompt,
 } from "./prompts.js";
 
-type TargetCiObservation = {
+type CiObservation = {
   sha: string;
   firstSeenAt: number;
 };
@@ -102,8 +108,23 @@ export class Machine {
     private linear: LinearClient,
     private runner: CodexRunner,
     private log: Log,
-    private githubFactory = (r: Repo) => new GitHub(gitConfig(r)),
+    private githubFactory = (r: Repo, prCiInitialized?: PrCiInitialized) =>
+      new GitHub(gitConfig(r), undefined, prCiInitialized),
   ) {}
+  private github(r: Repo) {
+    const delay = r.pr_ci_init_delay_seconds;
+    if (delay === undefined) return this.githubFactory(r);
+    return this.githubFactory(r, (pr, requestedAt) => {
+      const key = `pr_ci_observation:${r.id}:${pr.number}`;
+      const observation = this.store.get<CiObservation>(key);
+      if (observation?.sha !== pr.head) {
+        this.store.set(key, { sha: pr.head, firstSeenAt: Date.now() });
+        return false;
+      }
+      // A read started before the deadline cannot clear the gate.
+      return requestedAt >= observation.firstSeenAt + delay * 1000;
+    });
+  }
   reload(c: Config) {
     const repositorySettings = (config: Config) =>
       config.repositories.map(({ concurrency, ...settings }) => settings);
@@ -460,7 +481,7 @@ export class Machine {
           await this.runner.reloadAuthentication();
           break;
         case "GitHub":
-          await this.githubFactory(repo!).masterHealth();
+          await this.github(repo!).masterHealth();
           break;
       }
       this.store.set(`auth:${scope}`, null);
@@ -799,7 +820,7 @@ export class Machine {
             (x) => x.id === linked.repo,
           );
           if (!target || full.state !== target.states.done) return false;
-          const pr = await this.githubFactory(target).pr(linked.prNumber!);
+          const pr = await this.github(target).pr(linked.prNumber!);
           if (pr.state !== "MERGED" || pr.base !== target.branch) return false;
           continue;
         }
@@ -816,7 +837,7 @@ export class Machine {
           (x) => x.github.toLowerCase() === match[1].toLowerCase(),
         );
         if (!target || full.state !== target.states.done) return false;
-        const pr = await this.githubFactory(target).pr(Number(match[2]));
+        const pr = await this.github(target).pr(Number(match[2]));
         if (pr.state !== "MERGED" || pr.base !== target.branch) return false;
       }
     }
@@ -874,7 +895,7 @@ export class Machine {
         j,
         async (signal) => {
           const route = routing(c, issue.labels);
-          const git = this.githubFactory(r);
+          const git = this.github(r);
           if (!j.workspace) j.workspace = await git.prepare(issue.identifier);
           this.store.save(j);
           const response = await this.runTicket(j, issue, {
@@ -956,7 +977,7 @@ export class Machine {
         .find(Boolean);
       const number = execution?.prNumber ?? (own ? Number(own[1]) : undefined);
       if (!number) continue;
-      const git = this.githubFactory(r);
+      const git = this.github(r);
       const pr = await git.pr(number);
       if (pr.state !== "OPEN" || pr.base !== r.branch || pr.draft) continue;
       const old = this.job(r.id, issue.id, "review");
@@ -976,7 +997,7 @@ export class Machine {
         old.status !== "waiting"
       )
         continue;
-      if (pr.checks !== "success") {
+      if (!prChecksReady(pr)) {
         if (pr.checks === "failure")
           this.sync({
             issueId: issue.id,
@@ -1027,7 +1048,7 @@ export class Machine {
             current.state !== "OPEN" ||
             current.base !== r.branch ||
             current.draft ||
-            current.checks !== "success" ||
+            !prChecksReady(current) ||
             current.head !== pr.head ||
             latestIssue.description !== issue.description ||
             latestIssue.title !== issue.title ||
@@ -1081,7 +1102,7 @@ export class Machine {
       );
     }
   }
-  private async refreshTargetHealth(r: Repo, git = this.githubFactory(r)) {
+  private async refreshTargetHealth(r: Repo, git = this.github(r)) {
     const delay = r.target_ci_init_delay_seconds;
     let health: TargetHealth;
     if (delay === undefined) {
@@ -1090,7 +1111,7 @@ export class Machine {
       const sha = await git.targetCommit();
       const now = Date.now();
       const key = `target_ci_observation:${r.id}`;
-      let observation = this.store.get<TargetCiObservation>(key);
+      let observation = this.store.get<CiObservation>(key);
       if (observation?.sha !== sha) {
         observation = { sha, firstSeenAt: now };
         this.store.set(key, observation);
@@ -1236,7 +1257,7 @@ export class Machine {
         .find(Boolean);
       const number = execution?.prNumber ?? linked;
       if (!number) continue;
-      const pr = await this.githubFactory(r).pr(number);
+      const pr = await this.github(r).pr(number);
       if (pr.base !== r.branch) continue;
       if (pr.state === "MERGED") {
         await this.merged(r, issue, pr);
@@ -1253,7 +1274,7 @@ export class Machine {
         );
         continue;
       }
-      if (pr.mergeable !== "MERGEABLE" || pr.checks !== "success") continue;
+      if (pr.mergeable !== "MERGEABLE" || !prChecksReady(pr)) continue;
       if (!(await this.dependenciesReady(issue, r))) continue;
       candidates.push({
         issueId: issue.id,
@@ -1394,7 +1415,7 @@ You are the Merge planning agent for group ${group.id}, separate from the progra
       const d = group.candidates.find((candidate) => candidate.issueId === id)!;
       if ([...this.active.values()].some((a) => a.job.issueId === id)) return;
       const issue = await this.linear.getIssue(id);
-      const git = this.githubFactory(r);
+      const git = this.github(r);
       const pr = await git.pr(d.pr);
       if (pr.base !== r.branch || pr.state === "CLOSED" || pr.draft) {
         consume(id);
@@ -1434,7 +1455,7 @@ You are the Merge planning agent for group ${group.id}, separate from the progra
         consume(id);
         continue;
       }
-      if (pr.mergeable !== "MERGEABLE" || pr.checks !== "success") return;
+      if (pr.mergeable !== "MERGEABLE" || !prChecksReady(pr)) return;
       if (!(await this.dependenciesReady(issue, r))) return;
       const isRepair = id === repairId;
       const current = this.store.get<TargetHealth>(`health:${r.id}`)!;
@@ -1493,7 +1514,7 @@ You are the Merge planning agent for group ${group.id}, separate from the progra
       if ([...this.active.values()].some((a) => a.job.issueId === j.issueId))
         continue;
       if (this.store.get(`cleaned:${j.id}`)) continue;
-      const git = this.githubFactory(r);
+      const git = this.github(r);
       const pr = j.prNumber
         ? await git.pr(j.prNumber)
         : await git.findPr(j.workspace!.branch);
@@ -1579,7 +1600,7 @@ You are the Merge planning agent for group ${group.id}, separate from the progra
           (job) =>
             job.status === "done" && job.maintenance?.direction === direction,
         )?.maintenance?.to;
-        const to = await this.githubFactory(r).targetCommit();
+        const to = await this.github(r).targetCommit();
         j.maintenance = { direction, from, to };
         this.store.save(j);
       }

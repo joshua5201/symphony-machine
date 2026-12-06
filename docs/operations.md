@@ -46,6 +46,8 @@ A failed target-branch CI run pauses ordinary merges and creates a deduplicated 
 
 For repositories that use GitHub Actions path filters, set `target_ci_init_delay_seconds` on the repository (for example, 120). The runner starts the delay when it first observes a target SHA and saves that time across restarts. After the delay, a successful query may omit workflows that did not run. Reported pending, failed, or indeterminate runs still block ordinary merges. A query error is retried. GitHub does not distinguish a deliberately filtered workflow from one that never started, so a missing run after the delay is accepted in this mode. The post-merge cooldown and PR check requirements still apply.
 
+For path-filtered PR checks, set `pr_ci_init_delay_seconds` on the repository (for example, 120). The runner tracks each PR head separately and retains its discovery time across restarts. After the window, a fresh GitHub response with an empty check list can admit the head to review and merge. A new commit starts its own window. Reported checks, required branch checks, independent review and the final head verification still apply.
+
 ## Dashboard access
 
 The dashboard runs inside the foreground runner and closes with it. Its controls pause/resume Symphony-managed work; independent intake sessions remain available.

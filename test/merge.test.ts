@@ -7,13 +7,18 @@ import { gitConfig, loadConfig } from "../src/config.js";
 import { Machine } from "../src/machine.js";
 import { Store, type Job } from "../src/store.js";
 import type { LinearIssue } from "../src/linear.js";
-import { GitHub, type PrInfo } from "../src/github.js";
+import {
+  GitHub,
+  type CommandResult,
+  type CommandRunner,
+  type PrInfo,
+} from "../src/github.js";
 
 const issueTime = "2026-11-07T00:00:00.000Z";
 const prTime = "2026-11-07T00:01:00.000Z";
 type HealthStatus = "success" | "failure" | "pending" | "unknown";
 
-function setup(t: TestContext) {
+function setup(t: TestContext, prCommands?: CommandRunner) {
   const dir = mkdtempSync(join(tmpdir(), "symphony-merge-test-"));
   const file = join(dir, "config.json");
   writeFileSync(
@@ -34,7 +39,8 @@ function setup(t: TestContext) {
   );
   const config = loadConfig(file);
   const repo = config.repositories[0];
-  const store = new Store(join(dir, "state.sqlite"));
+  const db = join(dir, "state.sqlite");
+  let store = new Store(db);
   const issues = new Map<string, LinearIssue>();
   const prs = new Map<number, PrInfo>();
   const merges: Array<{ number: number; head: string }> = [];
@@ -146,7 +152,18 @@ function setup(t: TestContext) {
         },
       } as any,
       () => {},
-      () => github as any,
+      (r, initialized) => {
+        if (!prCommands) return github as any;
+        return Object.assign(
+          new GitHub(gitConfig(r), prCommands, initialized),
+          {
+            targetCommit: github.targetCommit,
+            masterHealth: github.masterHealth,
+            reviewContext: github.reviewContext,
+            cleanup: github.cleanup,
+          },
+        );
+      },
     );
   }
   let machine = createMachine();
@@ -238,7 +255,9 @@ function setup(t: TestContext) {
       return machine;
     },
     repo,
-    store,
+    get store() {
+      return store;
+    },
     state,
     github,
     issues,
@@ -253,6 +272,8 @@ function setup(t: TestContext) {
     health,
     plan,
     restart() {
+      store.close();
+      store = new Store(db);
       machine = createMachine(machine.config);
       machine.recover();
     },
@@ -562,6 +583,156 @@ test("post-merge cooldown waits for target CI initialization, including a SHA fi
   f.state.now++;
   await f.merge();
   assert.deepEqual(f.mergedNumbers(), [1, 2]);
+});
+
+function setupPrCi(t: TestContext) {
+  const ci = {
+    rollup: [] as unknown,
+    beforeView: () => {},
+    required: undefined as CommandResult | undefined,
+    mergeCalls: [] as string[][],
+  };
+  const f = setup(t, async (file, args): Promise<CommandResult> => {
+    assert.equal(file, "gh");
+    const pr = f.prs.get(Number(args[2]))!;
+    switch (args[1]) {
+      case "view":
+        ci.beforeView();
+        return {
+          code: 0,
+          stderr: "",
+          stdout: JSON.stringify({
+            ...pr,
+            headRefOid: pr.head,
+            baseRefName: pr.base,
+            headRefName: pr.branch,
+            isDraft: pr.draft,
+            statusCheckRollup: ci.rollup,
+          }),
+        };
+      case "checks":
+        assert.ok(args.includes("--required"));
+        return (
+          ci.required ?? {
+            code: 1,
+            stdout: "",
+            stderr: `no checks reported on the '${pr.branch}' branch\n`,
+          }
+        );
+      case "merge":
+        ci.mergeCalls.push(args);
+        await f.github.merge(pr.number, pr.head);
+        return { code: 0, stdout: "", stderr: "" };
+      default:
+        throw new Error(`Unexpected gh command: ${args.join(" ")}`);
+    }
+  });
+  f.repo.pr_ci_init_delay_seconds = 60;
+  t.mock.method(Date, "now", () => f.state.now);
+  return { f, ci };
+}
+
+test("review waits for a fresh post-delay PR snapshot on the current head across restart", async (t) => {
+  const { f, ci } = setupPrCi(t);
+  const { issue, pr } = f.candidate();
+  issue.state = f.repo.states.review;
+  const review = async () => {
+    await (f.machine as any).reviews(f.repo, f.state.now);
+    await f.machine.drain();
+  };
+  ci.rollup = [{ status: "COMPLETED", conclusion: "SUCCESS" }];
+  await review();
+  assert.equal(f.plans.length, 0, "early green checks still wait");
+
+  f.state.now += 60_000;
+  pr.head = "new-head";
+  ci.rollup = [];
+  await review();
+  assert.equal(f.plans.length, 0, "a new head starts its own delay");
+
+  f.state.now += 59_999;
+  ci.beforeView = () => {
+    f.state.now++;
+  };
+  await review();
+  assert.equal(f.plans.length, 0, "a read spanning the deadline still waits");
+  ci.beforeView = () => {};
+  f.restart();
+
+  for (const rollup of [undefined, null]) {
+    ci.rollup = rollup;
+    await review();
+  }
+  assert.equal(f.plans.length, 0, "missing and null rollups remain unknown");
+
+  const ready = {
+    outcome: "completed",
+    result: { decision: "ready_to_merge", summary: "Approved" },
+  };
+  f.state.runner = async () => {
+    ci.rollup = [{ status: "IN_PROGRESS" }];
+    return ready;
+  };
+  ci.rollup = [];
+  await review();
+  assert.equal(f.plans.length, 1, "the empty rollup qualifies after restart");
+  assert.equal(
+    issue.state,
+    f.repo.states.review,
+    "new pending CI holds the handoff",
+  );
+
+  ci.rollup = [];
+  f.state.runner = async () => ready;
+  await review();
+  assert.equal(issue.state, f.repo.states.ready_to_merge);
+});
+
+test("merge admits initialized empty PR CI and rechecks live CI, required checks, and the reviewed SHA", async (t) => {
+  const { f, ci } = setupPrCi(t);
+  const { pr } = f.candidate();
+  f.machine.config.merge.group_interval_minutes = 1;
+  await f.plan();
+  assert.equal(f.plans.length, 0);
+  f.state.now += 60_000;
+  await f.plan();
+  assert.equal(f.plans.length, 1);
+
+  ci.rollup = [{ status: "COMPLETED", conclusion: "UNRECOGNIZED" }];
+  await f.merge();
+  assert.deepEqual(
+    ci.mergeCalls,
+    [],
+    "a present unknown status holds preflight",
+  );
+
+  ci.rollup = [];
+  const masterHealth = f.github.masterHealth;
+  const target = t.mock.method(f.github, "masterHealth", async () => {
+    ci.rollup = [{ status: "COMPLETED", conclusion: "FAILURE" }];
+    return masterHealth();
+  });
+  await assert.rejects(f.merge(), /PR checks are failure/);
+  target.mock.restore();
+
+  ci.rollup = [];
+  ci.required = { code: 0, stdout: '[{"bucket":"pending"}]', stderr: "" };
+  await assert.rejects(f.merge(), /Required checks have not passed/);
+  assert.deepEqual(ci.mergeCalls, []);
+
+  ci.required = undefined;
+  await f.merge();
+  assert.deepEqual(f.mergedNumbers(), [1]);
+  assert.deepEqual(ci.mergeCalls[0], [
+    "pr",
+    "merge",
+    "1",
+    "--squash",
+    "--match-head-commit",
+    pr.head,
+    "--repo",
+    f.repo.github,
+  ]);
 });
 
 for (const outcome of ["interrupted", "failed"] as const) {
