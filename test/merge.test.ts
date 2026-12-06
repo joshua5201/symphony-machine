@@ -3,11 +3,11 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
-import { loadConfig } from "../src/config.js";
+import { gitConfig, loadConfig } from "../src/config.js";
 import { Machine } from "../src/machine.js";
 import { Store, type Job } from "../src/store.js";
 import type { LinearIssue } from "../src/linear.js";
-import type { PrInfo } from "../src/github.js";
+import { GitHub, type PrInfo } from "../src/github.js";
 
 const issueTime = "2026-11-07T00:00:00.000Z";
 const prTime = "2026-11-07T00:01:00.000Z";
@@ -49,6 +49,7 @@ function setup(t: TestContext) {
     now: 1_000_000,
     targetSha: "target-head",
     targetHealth: "success" as HealthStatus,
+    targetRunsMissing: false,
     targetReads: 0,
     reviewFingerprint: "context-1",
     plannedOrder: [] as string[],
@@ -86,6 +87,21 @@ function setup(t: TestContext) {
       linearWrites.push({ issueId, comment });
     },
   };
+  const targetCi = new GitHub(gitConfig(repo), async (file, args) => {
+    assert.equal(file, "gh");
+    assert.equal(args[args.indexOf("--commit") + 1], state.targetSha);
+    const runs = state.targetRunsMissing
+      ? []
+      : [
+          {
+            headSha: state.targetSha,
+            status:
+              state.targetHealth === "pending" ? "in_progress" : "completed",
+            conclusion: state.targetHealth,
+          },
+        ];
+    return { code: 0, stdout: JSON.stringify(runs), stderr: "" };
+  });
   const github = {
     async pr(number: number) {
       assert(prs.has(number), `Unknown PR ${number}`);
@@ -100,8 +116,12 @@ function setup(t: TestContext) {
         inlineComments: [],
       };
     },
-    async masterHealth() {
+    async targetCommit() {
+      return state.targetSha;
+    },
+    async masterHealth(options?: Parameters<GitHub["masterHealth"]>[0]) {
       state.targetReads++;
+      if (options) return targetCi.masterHealth(options);
       return { sha: state.targetSha, status: state.targetHealth };
     },
     async merge(number: number, head: string) {
@@ -220,6 +240,7 @@ function setup(t: TestContext) {
     repo,
     store,
     state,
+    github,
     issues,
     prs,
     merges,
@@ -473,6 +494,74 @@ test("a newly advanced target restarts cooldown when the live expiry check obser
   await f.merge();
   assert.deepEqual(f.mergedNumbers(), [1, 2]);
   assert.equal(f.plans.length, 1);
+});
+
+test("opt-in target CI requires a fresh post-delay query even if all reported runs are initially green", async (t) => {
+  const f = setup(t);
+  const start = f.state.now;
+  f.repo.target_ci_init_delay_seconds = 60;
+  t.mock.method(Date, "now", () => f.state.now);
+  const readHealth = f.github.masterHealth.bind(f.github);
+  t.mock.method(
+    f.github,
+    "masterHealth",
+    async (...args: Parameters<typeof readHealth>) => {
+      const health = await readHealth(...args);
+      f.state.now = start + 60_000;
+      return health;
+    },
+  );
+  f.candidate();
+  await f.plan();
+  // The live preflight starts before the deadline and returns after it.
+  await f.merge();
+  assert.deepEqual(f.mergedNumbers(), []);
+
+  f.restart();
+  await f.merge();
+  assert.deepEqual(f.mergedNumbers(), []);
+  f.state.targetRunsMissing = true;
+  await f.health();
+  await f.merge();
+  assert.deepEqual(f.mergedNumbers(), [1]);
+});
+
+test("post-merge cooldown waits for target CI initialization, including a SHA first seen at expiry", async (t) => {
+  const f = setup(t);
+  f.repo.target_ci_init_delay_seconds = 10;
+  f.machine.config.merge.cooldown_minutes = 1;
+  t.mock.method(Date, "now", () => f.state.now);
+  f.candidate("first", 1);
+  f.candidate("second", 2);
+  await f.health();
+  await f.plan();
+  f.state.now += 10_000;
+  await f.health();
+  await f.merge();
+  assert.deepEqual(f.mergedNumbers(), [1]);
+
+  f.state.targetRunsMissing = true;
+  await f.health();
+  await f.merge();
+  f.state.now += 10_000;
+  await f.health();
+  await f.merge();
+  assert.deepEqual(f.mergedNumbers(), [1]);
+
+  f.state.now += 60_000;
+  f.state.targetSha = "target-advanced-at-cooldown-expiry";
+  await f.merge();
+  assert.deepEqual(f.mergedNumbers(), [1]);
+
+  f.state.now += 10_000;
+  await f.health();
+  await f.merge();
+  f.state.now += 60_000 - 1;
+  await f.merge();
+  assert.deepEqual(f.mergedNumbers(), [1]);
+  f.state.now++;
+  await f.merge();
+  assert.deepEqual(f.mergedNumbers(), [1, 2]);
 });
 
 for (const outcome of ["interrupted", "failed"] as const) {

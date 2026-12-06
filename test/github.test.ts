@@ -568,6 +568,59 @@ test("master health requires configured workflows on the exact remote target SHA
   assert.equal((await github.masterHealth()).status, "pending");
 });
 
+test("target health can tolerate absent runs while preserving all observed run statuses and query errors", async () => {
+  const sha = "target-sha";
+  let status = "completed";
+  let conclusion = "success";
+  let ciMissing = false;
+  let queryFailed = false;
+  const github = new GitHub(
+    {
+      id: "app",
+      path: tmpdir(),
+      github: "demo/app",
+      branch: "main",
+      remote: "origin",
+      worktreeRoot: join(tmpdir(), "unused-worktrees"),
+      requiredWorkflows: ["ci.yml", "optional.yml"],
+    },
+    async (file, args) => {
+      assert.equal(file, "gh");
+      assert.deepEqual(args.slice(0, 6), [
+        "run",
+        "list",
+        "--branch",
+        "main",
+        "--commit",
+        sha,
+      ]);
+      if (args.includes("optional.yml")) {
+        if (queryFailed)
+          return { code: 1, stdout: "", stderr: "API unavailable" };
+        return okay("[]");
+      }
+      return okay(
+        ciMissing
+          ? "[]"
+          : JSON.stringify([{ headSha: sha, status, conclusion }]),
+      );
+    },
+  );
+  const health = () => github.masterHealth({ sha, allowMissingRuns: true });
+  assert.equal((await health()).status, "success");
+  conclusion = "failure";
+  assert.equal((await health()).status, "failure");
+  conclusion = "";
+  status = "in_progress";
+  assert.equal((await health()).status, "pending");
+  status = "completed";
+  assert.equal((await health()).status, "unknown");
+  ciMissing = true;
+  assert.equal((await health()).status, "success");
+  queryFailed = true;
+  await assert.rejects(health, /API unavailable/);
+});
+
 const androidWorkflows = [
   {
     name: "Android debug artifacts",
