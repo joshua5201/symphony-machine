@@ -14,8 +14,14 @@ export interface RepositoryConfig {
   branch: string;
   remote: string;
   worktreeRoot: string;
-  /** Workflow names or file paths. Missing runs never count as success. */
+  /** Workflow names or file paths. */
   requiredWorkflows?: string[];
+}
+
+export interface TargetHealth {
+  sha: string;
+  status: CheckStatus;
+  url?: string;
 }
 
 export interface PrInfo {
@@ -600,12 +606,10 @@ export class GitHub {
     }
   }
 
-  async masterHealth(): Promise<{
-    sha: string;
-    status: CheckStatus;
-    url?: string;
-  }> {
-    const sha = await this.targetCommit();
+  async masterHealth(
+    options: { sha?: string; allowMissingRuns?: boolean } = {},
+  ): Promise<TargetHealth> {
+    const sha = options.sha ?? (await this.targetCommit());
     const workflows = this.repo.requiredWorkflows;
     let runs: WorkflowRun[];
     let missing = false;
@@ -642,8 +646,11 @@ export class GitHub {
     const states = runs.map((run) =>
       checkStatus({ status: run.status, conclusion: run.conclusion }),
     );
-    if (missing) states.push("unknown");
-    const status = aggregate(states);
+    if (missing && !options.allowMissingRuns) states.push("unknown");
+    const status =
+      options.allowMissingRuns && !states.length
+        ? "success"
+        : aggregate(states);
     const url =
       runs.find((_, index) => states[index] === status)?.url ?? runs[0]?.url;
     return { sha, status, ...(url ? { url } : {}) };

@@ -86,3 +86,28 @@ test("worktrees default inside each repository while explicit roots retain confi
     cooldown_minutes: 2,
   });
 });
+
+test("target CI initialization delay is an opt-in positive number of seconds", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "symphony-config-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const configPath = join(directory, "config.yaml");
+  const repository = `repositories:\n  - id: app\n    path: .\n    github: demo/app\n    team: Demo\n    project: App\n`;
+  await writeFile(configPath, repository);
+  assert.equal(
+    loadConfig(configPath).repositories[0].target_ci_init_delay_seconds,
+    undefined,
+  );
+  await writeFile(
+    configPath,
+    `${repository}    target_ci_init_delay_seconds: 60\n`,
+  );
+  assert.equal(
+    loadConfig(configPath).repositories[0].target_ci_init_delay_seconds,
+    60,
+  );
+  await writeFile(
+    configPath,
+    `${repository}    target_ci_init_delay_seconds: 0\n`,
+  );
+  assert.throws(() => loadConfig(configPath), /target_ci_init_delay_seconds/);
+});

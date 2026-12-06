@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import retry from "retry";
 import type { Config, Repo } from "./config.js";
 import { gitConfig, routing } from "./config.js";
-import { GitHub, type PrInfo } from "./github.js";
+import { GitHub, type PrInfo, type TargetHealth } from "./github.js";
 import { CodexRunner, type RunInput, type RunResult } from "./codex.js";
 import type { LinearClient, LinearIssue } from "./linear.js";
 import { Store, type AuthHold, type Job } from "./store.js";
@@ -18,10 +18,9 @@ import {
   reviewPrompt,
 } from "./prompts.js";
 
-type Health = {
+type TargetCiObservation = {
   sha: string;
-  status: "pending" | "success" | "failure" | "unknown";
-  url?: string;
+  firstSeenAt: number;
 };
 type MergeCandidate = {
   issueId: string;
@@ -1082,9 +1081,31 @@ export class Machine {
       );
     }
   }
+  private async refreshTargetHealth(r: Repo, git = this.githubFactory(r)) {
+    const delay = r.target_ci_init_delay_seconds;
+    let health: TargetHealth;
+    if (delay === undefined) {
+      health = await git.masterHealth();
+    } else {
+      const sha = await git.targetCommit();
+      const now = Date.now();
+      const key = `target_ci_observation:${r.id}`;
+      let observation = this.store.get<TargetCiObservation>(key);
+      if (observation?.sha !== sha) {
+        observation = { sha, firstSeenAt: now };
+        this.store.set(key, observation);
+      }
+      // Only a workflow query started after the deadline can clear this gate.
+      const initialized = now >= observation.firstSeenAt + delay * 1000;
+      health = await git.masterHealth({ sha, allowMissingRuns: initialized });
+      if (!initialized && health.status === "success")
+        health = { ...health, status: "pending" };
+    }
+    this.store.set(`health:${r.id}`, health);
+    return health;
+  }
   private async health(r: Repo) {
-    const h = await this.githubFactory(r).masterHealth();
-    this.store.set(`health:${r.id}`, h);
+    const h = await this.refreshTargetHealth(r);
     if (h.status !== "failure") return;
     const key = `incident:${r.id}:${h.sha}`;
     if (this.store.get(key)) return;
@@ -1111,7 +1132,7 @@ export class Machine {
   }
   private async merge(r: Repo, now = Date.now()) {
     if (!r.auto_merge || this.dispatchStopped(r.id)) return;
-    const health = this.store.get<Health>(`health:${r.id}`);
+    const health = this.store.get<TargetHealth>(`health:${r.id}`);
     if (!health) return;
     const interval = this.config.merge.group_interval_minutes * 60000;
     const next = this.store.get<number>(`merge_next:${r.id}`) ?? now;
@@ -1252,15 +1273,14 @@ export class Machine {
     const key = `merge_observation:${r.id}`;
     const observation = this.store.get<MergeObservation | null>(key);
     if (!observation) return true;
-    let health = this.store.get<Health>(`health:${r.id}`)!;
+    let health = this.store.get<TargetHealth>(`health:${r.id}`)!;
     // Recheck live facts when the observation window expires, including the last PR.
     if (
       observation.healthySince !== undefined &&
       now >=
         observation.healthySince + this.config.merge.cooldown_minutes * 60000
     ) {
-      health = await this.githubFactory(r).masterHealth();
-      this.store.set(`health:${r.id}`, health);
+      health = await this.refreshTargetHealth(r);
     }
     if (
       health.status !== "success" ||
@@ -1358,7 +1378,7 @@ You are the Merge planning agent for group ${group.id}, separate from the progra
       finish();
       return;
     }
-    const health = this.store.get<Health>(`health:${r.id}`)!;
+    const health = this.store.get<TargetHealth>(`health:${r.id}`)!;
     const repairId = this.store.get<string>(`repair:${r.id}`);
     const repair =
       health.status === "failure" && group.order.includes(repairId ?? "");
@@ -1381,8 +1401,7 @@ You are the Merge planning agent for group ${group.id}, separate from the progra
         continue;
       }
       if (pr.state === "MERGED") {
-        const latest = await git.masterHealth();
-        this.store.set(`health:${r.id}`, latest);
+        await this.refreshTargetHealth(r, git);
         await this.merged(r, issue, pr);
         this.store.set(`merge_observation:${r.id}`, { groupId: group.id });
         consume(id);
@@ -1418,14 +1437,13 @@ You are the Merge planning agent for group ${group.id}, separate from the progra
       if (pr.mergeable !== "MERGEABLE" || pr.checks !== "success") return;
       if (!(await this.dependenciesReady(issue, r))) return;
       const isRepair = id === repairId;
-      const current = this.store.get<Health>(`health:${r.id}`)!;
+      const current = this.store.get<TargetHealth>(`health:${r.id}`)!;
       if (
         current.status !== "success" &&
         !(current.status === "failure" && isRepair)
       )
         return;
-      const latest = await git.masterHealth();
-      this.store.set(`health:${r.id}`, latest);
+      const latest = await this.refreshTargetHealth(r, git);
       if (
         latest.status !== "success" &&
         !(latest.status === "failure" && isRepair)
