@@ -85,6 +85,7 @@ const schema = z.object({
         worktree_root: z.string().optional(),
         required_workflows: z.array(z.string()).default([]),
         target_ci_init_delay_seconds: positive.optional(),
+        pr_ci_init_delay_seconds: positive.optional(),
         auto_merge: z.boolean().default(true),
         concurrency: concurrency.prefault({}),
         states: z

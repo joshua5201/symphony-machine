@@ -61,6 +61,8 @@ repositories:
     required_workflows: [ci.yml]
     # For path-filtered target workflows, allow absent runs after a discovery delay.
     # target_ci_init_delay_seconds: 120
+    # For PRs that may intentionally have zero checks, allow an empty list after discovery.
+    # pr_ci_init_delay_seconds: 120
     states:
       todo: Todo
       in_progress: In Progress
