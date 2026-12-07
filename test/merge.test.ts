@@ -55,6 +55,7 @@ function setup(t: TestContext, prCommands?: CommandRunner) {
     now: 1_000_000,
     targetSha: "target-head",
     targetHealth: "success" as HealthStatus,
+    targetCommitMessage: "Update target branch",
     targetRunsMissing: false,
     targetReads: 0,
     reviewFingerprint: "context-1",
@@ -71,8 +72,10 @@ function setup(t: TestContext, prCommands?: CommandRunner) {
     }),
   };
   const linear = {
-    async getIssue(id: string) {
+    async getIssue(id: string, onComment?: (body: string) => void) {
       assert(issues.has(id), `Unknown issue ${id}`);
+      for (const { issueId, comment } of linearWrites)
+        if (issueId === id && comment) onComment?.(comment);
       return structuredClone(issues.get(id)!);
     },
     async listIssues(filter: { state?: string }) {
@@ -95,6 +98,10 @@ function setup(t: TestContext, prCommands?: CommandRunner) {
   };
   const targetCi = new GitHub(gitConfig(repo), async (file, args) => {
     assert.equal(file, "gh");
+    if (args[0] === "api") {
+      assert.equal(args[1], `repos/${repo.github}/commits/${state.targetSha}`);
+      return { code: 0, stdout: state.targetCommitMessage, stderr: "" };
+    }
     assert.equal(args[args.indexOf("--commit") + 1], state.targetSha);
     const runs = state.targetRunsMissing
       ? []
@@ -127,8 +134,10 @@ function setup(t: TestContext, prCommands?: CommandRunner) {
     },
     async masterHealth(options?: Parameters<GitHub["masterHealth"]>[0]) {
       state.targetReads++;
-      if (options) return targetCi.masterHealth(options);
-      return { sha: state.targetSha, status: state.targetHealth };
+      return targetCi.masterHealth({
+        ...options,
+        sha: options?.sha ?? state.targetSha,
+      });
     },
     async merge(number: number, head: string) {
       merges.push({ number, head });
@@ -541,13 +550,71 @@ test("opt-in target CI requires a fresh post-delay query even if all reported ru
   f.restart();
   await f.merge();
   assert.deepEqual(f.mergedNumbers(), []);
-  f.state.targetRunsMissing = true;
   await f.health();
   await f.merge();
   assert.deepEqual(f.mergedNumbers(), [1]);
 });
 
-test("post-merge cooldown waits for target CI initialization, including a SHA first seen at expiry", async (t) => {
+test("missing target CI blocks eligible tickets after the default grace period and reports each SHA once per issue", async (t) => {
+  const f = setup(t);
+  const start = f.state.now;
+  t.mock.method(Date, "now", () => f.state.now);
+  const { issue: first } = f.candidate("first", 1);
+  await f.plan();
+  const { issue: late } = f.candidate("late", 2);
+  f.state.targetRunsMissing = true;
+
+  const poll = async () => {
+    await f.health();
+    await f.merge();
+    await f.machine.flush();
+  };
+  const comments = (id: string) =>
+    f.linearWrites.flatMap(({ issueId, comment }) =>
+      issueId === id && comment ? [comment] : [],
+    );
+
+  await poll();
+  f.restart();
+  f.state.now = start + 900_000 - 1;
+  await poll();
+  assert.equal(first.state, f.repo.states.ready_to_merge);
+  assert.equal(late.state, f.repo.states.ready_to_merge);
+  assert.deepEqual(f.linearWrites, []);
+  assert.deepEqual(f.mergedNumbers(), []);
+
+  f.state.now++;
+  await poll();
+  for (const issue of [first, late]) {
+    assert.equal(issue.state, f.repo.states.blocked);
+    const notes = comments(issue.id);
+    assert.equal(notes.length, 1);
+    assert.match(notes[0], /TARGET_CI_MISSING/);
+    assert.match(notes[0], /\p{Script=Han}/u);
+    assert.ok(notes[0].includes(f.state.targetSha));
+  }
+  assert.equal(f.plans.length, 1);
+  assert.deepEqual(f.mergedNumbers(), []);
+
+  f.restart();
+  first.state = f.repo.states.ready_to_merge;
+  await poll();
+  assert.equal(first.state, f.repo.states.blocked);
+  assert.equal(comments(first.id).length, 1);
+
+  first.state = f.repo.states.ready_to_merge;
+  f.state.targetSha = "new-target-without-ci";
+  await poll();
+  assert.equal(first.state, f.repo.states.ready_to_merge);
+  f.state.now += 900_000;
+  await poll();
+  assert.equal(first.state, f.repo.states.blocked);
+  assert.equal(comments(first.id).length, 2);
+  assert.ok(comments(first.id)[1].includes(f.state.targetSha));
+  assert.deepEqual(f.mergedNumbers(), []);
+});
+
+test("an explicit skip starts the post-merge cooldown only after the target CI grace period", async (t) => {
   const f = setup(t);
   f.repo.target_ci_init_delay_seconds = 10;
   f.machine.config.merge.cooldown_minutes = 1;
@@ -562,6 +629,7 @@ test("post-merge cooldown waits for target CI initialization, including a SHA fi
   assert.deepEqual(f.mergedNumbers(), [1]);
 
   f.state.targetRunsMissing = true;
+  f.state.targetCommitMessage = "Update target branch [skip ci]";
   await f.health();
   await f.merge();
   f.state.now += 10_000;
@@ -569,7 +637,11 @@ test("post-merge cooldown waits for target CI initialization, including a SHA fi
   await f.merge();
   assert.deepEqual(f.mergedNumbers(), [1]);
 
-  f.state.now += 60_000;
+  f.state.now += 50_000;
+  await f.merge();
+  assert.deepEqual(f.mergedNumbers(), [1]);
+
+  f.state.now += 10_000;
   f.state.targetSha = "target-advanced-at-cooldown-expiry";
   await f.merge();
   assert.deepEqual(f.mergedNumbers(), [1]);
@@ -583,6 +655,7 @@ test("post-merge cooldown waits for target CI initialization, including a SHA fi
   f.state.now++;
   await f.merge();
   assert.deepEqual(f.mergedNumbers(), [1, 2]);
+  assert.deepEqual(f.linearWrites, []);
 });
 
 function setupPrCi(t: TestContext) {
@@ -708,10 +781,14 @@ test("merge admits initialized empty PR CI and rechecks live CI, required checks
 
   ci.rollup = [];
   const masterHealth = f.github.masterHealth;
-  const target = t.mock.method(f.github, "masterHealth", async () => {
-    ci.rollup = [{ status: "COMPLETED", conclusion: "FAILURE" }];
-    return masterHealth();
-  });
+  const target = t.mock.method(
+    f.github,
+    "masterHealth",
+    async (...args: Parameters<typeof masterHealth>) => {
+      ci.rollup = [{ status: "COMPLETED", conclusion: "FAILURE" }];
+      return masterHealth(...args);
+    },
+  );
   await assert.rejects(f.merge(), /PR checks are failure/);
   target.mock.restore();
 

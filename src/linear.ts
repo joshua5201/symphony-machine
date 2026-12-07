@@ -456,7 +456,10 @@ export class LinearClient {
     return issues;
   }
 
-  async getIssue(id: string): Promise<LinearIssue> {
+  async getIssue(
+    id: string,
+    onComment?: (body: string) => void,
+  ): Promise<LinearIssue> {
     const tool = this.tool(["get_issue"]);
     const raw = await this.call(tool, {
       id,
@@ -484,7 +487,9 @@ export class LinearClient {
     const issue = await normalizeIssue(raw, (blockerId) =>
       this.call(this.tool(["get_issue"]), { id: blockerId }),
     );
-    const comments = this.tools.get("list_comments");
+    const comments = onComment
+      ? this.tool(["list_comments"])
+      : this.tools.get("list_comments");
     if (comments) {
       const properties = comments.inputSchema.properties ?? {};
       const cursorKey =
@@ -511,6 +516,7 @@ export class LinearClient {
           throw new Error("Linear list_comments returned no comments array.");
         for (const row of rows)
           if (isObject(row) && typeof row.body === "string") {
+            onComment?.(row.body);
             issue.prUrls.push(...extractPrUrls(row.body));
           }
         if (Array.isArray(raw)) break;
