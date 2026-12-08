@@ -22,6 +22,8 @@ export interface TargetHealth {
   sha: string;
   status: CheckStatus;
   url?: string;
+  /** Configured workflows with no run, or [] when no workflows are configured and no run exists. */
+  missingRuns?: string[];
 }
 
 export interface PrInfo {
@@ -235,6 +237,15 @@ function aggregate(statuses: CheckStatus[]): CheckStatus {
   return "success";
 }
 
+function skipsPushChecks(message: string): boolean {
+  if (/\[(?:skip ci|ci skip|no ci|skip actions|actions skip)\]/.test(message))
+    return true;
+  // GitHub requires two empty lines before the trailer block and skip-checks last.
+  return /\n\n\n(?:[A-Za-z0-9-]+[ \t]*:[^\n]*\n(?:[ \t][^\n]*\n)*)*skip-checks: ?true$/.test(
+    message.replaceAll("\r\n", "\n"),
+  );
+}
+
 function checkStatus(check: {
   status?: string;
   conclusion?: string;
@@ -352,6 +363,18 @@ export class GitHub {
 
   private gh(args: string[]): Promise<string> {
     return this.command("gh", [...args, "--repo", this.repo.github]);
+  }
+
+  private ghApi(endpoint: string, args: string[]): Promise<string> {
+    const repository = this.repo.github
+      .split("/")
+      .map(encodeURIComponent)
+      .join("/");
+    return this.command("gh", [
+      "api",
+      `repos/${repository}/${endpoint}`,
+      ...args,
+    ]);
   }
 
   async targetCommit(): Promise<string> {
@@ -518,21 +541,12 @@ export class GitHub {
   async reviewContext(number: number): Promise<PrReviewContext> {
     if (!Number.isSafeInteger(number) || number < 1)
       throw new Error("Invalid pull request number");
-    const repository = this.repo.github
-      .split("/")
-      .map(encodeURIComponent)
-      .join("/");
     const list = async <T extends { id: number }>(
       endpoint: string,
     ): Promise<T[]> => {
       // gh api does not accept --repo. --slurp preserves all paginated arrays.
       const pages = JSON.parse(
-        await this.command("gh", [
-          "api",
-          `repos/${repository}/${endpoint}?per_page=100`,
-          "--paginate",
-          "--slurp",
-        ]),
+        await this.ghApi(`${endpoint}?per_page=100`, ["--paginate", "--slurp"]),
       ) as T[][];
       return pages.flat().sort((a, b) => a.id - b.id);
     };
@@ -641,12 +655,12 @@ export class GitHub {
   }
 
   async masterHealth(
-    options: { sha?: string; allowMissingRuns?: boolean } = {},
+    options: { sha?: string; checkSkip?: boolean } = {},
   ): Promise<TargetHealth> {
     const sha = options.sha ?? (await this.targetCommit());
     const workflows = this.repo.requiredWorkflows;
     let runs: WorkflowRun[];
-    let missing = false;
+    const missingRuns: string[] = [];
     const args = [
       "run",
       "list",
@@ -665,7 +679,7 @@ export class GitHub {
         ) as WorkflowRun[];
         const run = found.find((run) => run.headSha === sha);
         if (run) runs.push(run);
-        else missing = true;
+        else missingRuns.push(workflow);
       }
     } else {
       const found = JSON.parse(
@@ -680,14 +694,21 @@ export class GitHub {
     const states = runs.map((run) =>
       checkStatus({ status: run.status, conclusion: run.conclusion }),
     );
-    if (missing && !options.allowMissingRuns) states.push("unknown");
-    const status =
-      options.allowMissingRuns && !states.length
-        ? "success"
-        : aggregate(states);
+    const status = aggregate(states);
     const url =
       runs.find((_, index) => states[index] === status)?.url ?? runs[0]?.url;
-    return { sha, status, ...(url ? { url } : {}) };
+    const health = { sha, status, ...(url ? { url } : {}) };
+    if (!runs.length || (status === "success" && missingRuns.length)) {
+      if (options.checkSkip) {
+        const message = await this.ghApi(`commits/${encodeURIComponent(sha)}`, [
+          "--jq",
+          ".commit.message",
+        ]);
+        if (skipsPushChecks(message)) return { ...health, status: "success" };
+      }
+      return { ...health, status: "unknown", missingRuns };
+    }
+    return health;
   }
 
   private assertTarget(pr: PrInfo): void {

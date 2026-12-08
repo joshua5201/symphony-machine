@@ -1103,24 +1103,25 @@ export class Machine {
     }
   }
   private async refreshTargetHealth(r: Repo, git = this.github(r)) {
-    const delay = r.target_ci_init_delay_seconds;
-    let health: TargetHealth;
-    if (delay === undefined) {
-      health = await git.masterHealth();
-    } else {
-      const sha = await git.targetCommit();
-      const now = Date.now();
-      const key = `target_ci_observation:${r.id}`;
-      let observation = this.store.get<CiObservation>(key);
-      if (observation?.sha !== sha) {
-        observation = { sha, firstSeenAt: now };
-        this.store.set(key, observation);
-      }
-      // Only a workflow query started after the deadline can clear this gate.
-      const initialized = now >= observation.firstSeenAt + delay * 1000;
-      health = await git.masterHealth({ sha, allowMissingRuns: initialized });
-      if (!initialized && health.status === "success")
-        health = { ...health, status: "pending" };
+    const sha = await git.targetCommit();
+    const now = Date.now();
+    const key = `target_ci_observation:${r.id}`;
+    let observation = this.store.get<CiObservation>(key);
+    if (observation?.sha !== sha) {
+      observation = { sha, firstSeenAt: now };
+      this.store.set(key, observation);
+    }
+    const delay = r.target_ci_init_delay_seconds ?? 900;
+    const initialized = now >= observation.firstSeenAt + delay * 1000;
+    const health = await git.masterHealth({ sha, checkSkip: initialized });
+    if (!initialized) {
+      // Only a successful query started after the grace period can establish missing CI.
+      delete health.missingRuns;
+      if (
+        r.target_ci_init_delay_seconds !== undefined &&
+        health.status === "success"
+      )
+        health.status = "pending";
     }
     this.store.set(`health:${r.id}`, health);
     return health;
@@ -1171,6 +1172,28 @@ export class Machine {
     // Advancing the schedule above skips busy boundaries without a catch-up run.
     if (this.count("merge", r.id)) return;
 
+    if (health.missingRuns !== undefined) {
+      const ready = await this.linear.listIssues({
+        team: r.team,
+        project: r.project,
+        state: r.states.ready_to_merge,
+      });
+      const candidates = await this.mergeCandidates(r, ready);
+      if (candidates.length) {
+        // Recheck the current target before reporting cached poll evidence to Linear.
+        const latest = await this.refreshTargetHealth(r);
+        if (latest.sha === health.sha && latest.missingRuns !== undefined)
+          for (const candidate of candidates)
+            await this.blockMissingTargetCi(
+              r,
+              candidate.issueId,
+              latest.sha,
+              latest.missingRuns,
+            );
+      }
+      return;
+    }
+
     if (health.status === "failure" && !repairGroup) {
       const repairId = this.store.get<string>(`repair:${r.id}`);
       if (repairId && group?.order?.includes(repairId)) {
@@ -1207,6 +1230,47 @@ export class Machine {
     if (!candidates.length) return;
     group = this.createMergeGroup(r, key, candidates);
     await this.processMergeGroup(r, key, group, now);
+  }
+  private async blockMissingTargetCi(
+    r: Repo,
+    id: string,
+    sha: string,
+    missing: string[],
+  ) {
+    const reason = "原因代碼：`TARGET_CI_MISSING`";
+    const commit = `目標 commit：\`${sha}\``;
+    let alreadyReported = false;
+    const issue = await this.linear.getIssue(id, (body) => {
+      if (body.includes(reason) && body.includes(commit))
+        alreadyReported = true;
+    });
+    if (issue.state !== r.states.ready_to_merge || this.skipIssue(issue, true))
+      return;
+    if (!alreadyReported) {
+      const result = missing.length
+        ? `缺少 workflow：${missing.join(", ")}`
+        : "0 runs";
+      await this.linear.comment(
+        id,
+        [
+          "**Symphony 自動合併已阻塞**",
+          "",
+          reason,
+          `目標分支：\`${r.branch}\``,
+          commit,
+          `GitHub 查詢結果：\`${result}\``,
+          "Commit skip 指令：`無`",
+          "",
+          `CI 啟動寬限期已過。Runner 已成功查詢 GitHub，仍缺少目標分支的 CI 紀錄。請確認該 commit 的 CI 觸發設定；解除阻塞後，將本票移回 \`${r.states.ready_to_merge}\`。`,
+        ].join("\n"),
+      );
+    }
+    await this.linear.updateIssue(id, { state: r.states.blocked });
+    this.log("merge_blocked_missing_target_ci", {
+      repo: r.id,
+      issue: issue.identifier,
+      sha,
+    });
   }
   private createMergeGroup(r: Repo, key: string, candidates: MergeCandidate[]) {
     const job = this.create(
