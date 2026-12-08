@@ -16,7 +16,38 @@ const role = z.object({
     .enum(["low", "medium", "high", "xhigh", "max", "ultra"])
     .default("xhigh"),
 });
+const slug = z.string().regex(/^[a-zA-Z0-9_-]+$/);
+const secret = z
+  .string()
+  .min(1)
+  .regex(/^[\x21-\x7e]+$/, "Node keys must be printable HTTP credentials");
+const masterSchema = z.object({
+  slug,
+  host: z.string().min(1).default("127.0.0.1"),
+  port: positive.max(65535).default(4311),
+  nodes: z.array(z.object({ slug, key: secret })).default([]),
+});
+const stages = z
+  .object({
+    lead: slug.optional(),
+    review: slug.optional(),
+    merge: slug.optional(),
+  })
+  .strict();
+const codexSettings = z
+  .object({
+    command: z.string().default("codex"),
+    linear_mcp_server: z.string().default("linear"),
+    args: z.array(z.string()).default(["app-server", "--listen", "stdio://"]),
+    workflow: z.string().default("~/.agents/workflows/WORKFLOW.md"),
+    lead: role.prefault({}),
+    implementation: role.prefault({}),
+    review: role.prefault({}),
+    maintenance: role.prefault({}),
+  })
+  .prefault({});
 const schema = z.object({
+  master: masterSchema.optional(),
   data_dir: z.string().default("~/.local/state/symphony-machine"),
   dashboard: z
     .object({
@@ -32,18 +63,7 @@ const schema = z.object({
       no_auto_pickup_label: z.string().default("no-auto-pickup"),
     })
     .prefault({}),
-  codex: z
-    .object({
-      command: z.string().default("codex"),
-      linear_mcp_server: z.string().default("linear"),
-      args: z.array(z.string()).default(["app-server", "--listen", "stdio://"]),
-      workflow: z.string().default("~/.agents/workflows/WORKFLOW.md"),
-      lead: role.prefault({}),
-      implementation: role.prefault({}),
-      review: role.prefault({}),
-      maintenance: role.prefault({}),
-    })
-    .prefault({}),
+  codex: codexSettings,
   polling: z
     .object({
       linear_seconds: positive.default(120),
@@ -75,7 +95,8 @@ const schema = z.object({
   repositories: z
     .array(
       z.object({
-        id: z.string().regex(/^[a-zA-Z0-9_-]+$/),
+        id: slug,
+        nodes: stages.optional(),
         path: z.string(),
         github: z.string().regex(/^[^/\s]+\/[^/\s]+$/),
         branch: z.string().default("master"),
@@ -115,14 +136,60 @@ export function expand(p: string, base = process.cwd()): string {
         : p,
   );
 }
+function readConfigFile(file: string) {
+  const source = readFileSync(file, "utf8");
+  try {
+    return parse(source, { prettyErrors: false });
+  } catch {
+    throw new Error(`Invalid YAML in ${file}`);
+  }
+}
 export function loadConfig(file: string): Config {
-  const c = schema.parse(parse(readFileSync(file, "utf8")));
+  const c = schema.parse(readConfigFile(file));
   const base = dirname(resolve(file));
   c.data_dir = expand(c.data_dir, base);
   c.codex.workflow = expand(c.codex.workflow, base);
   const ids = new Set<string>(),
     projects = new Set<string>();
+  const local = c.master?.slug ?? "local";
+  const nodeIds = new Set([local]);
+  const keys = new Set<string>();
+  for (const node of c.master?.nodes ?? []) {
+    if (nodeIds.has(node.slug) || keys.has(node.key))
+      throw new Error("Each node requires a unique slug and key");
+    nodeIds.add(node.slug);
+    keys.add(node.key);
+  }
+  const targets = new Map<
+    string,
+    { mergeNode: string; workflows: string; targetDelay?: number }
+  >();
   for (const r of c.repositories) {
+    for (const node of Object.values(r.nodes ?? {})) {
+      if (!nodeIds.has(node))
+        throw new Error(`Unknown node ${node} for ${r.id}`);
+    }
+    const target = r.github.toLowerCase() + ":" + r.branch;
+    const mergeNode = r.nodes?.merge ?? local;
+    const previous = targets.get(target);
+    const workflows = JSON.stringify([...new Set(r.required_workflows)].sort());
+    if (previous && previous.mergeNode !== mergeNode)
+      throw new Error(
+        `Projects sharing ${target} must use the same merge node`,
+      );
+    if (previous && previous.workflows !== workflows)
+      throw new Error(
+        `Projects sharing ${target} must use the same required workflows`,
+      );
+    if (previous && previous.targetDelay !== r.target_ci_init_delay_seconds)
+      throw new Error(
+        `Projects sharing ${target} must use the same target_ci_init_delay_seconds`,
+      );
+    targets.set(target, {
+      mergeNode,
+      workflows,
+      targetDelay: r.target_ci_init_delay_seconds,
+    });
     if (ids.has(r.id) || projects.has(`${r.team}/${r.project}`))
       throw new Error(
         "Repository IDs and team/project mappings must be unique",
@@ -169,4 +236,39 @@ export function routing(c: Config, labels: string[]) {
       ),
     },
   };
+}
+
+const workerSchema = z.object({
+  master_url: z.url({ protocol: /^https?$/ }),
+  slug,
+  key: secret,
+  data_dir: z.string().default("~/.local/state/symphony-worker"),
+  codex: codexSettings,
+  repositories: z.record(
+    slug,
+    z.object({
+      path: z.string().min(1),
+      worktree_root: z.string().optional(),
+      remote: z.string().optional(),
+    }),
+  ),
+});
+export function loadWorkerConfig(file: string) {
+  const c = workerSchema.parse(readConfigFile(file));
+  const base = dirname(resolve(file));
+  c.data_dir = expand(c.data_dir, base);
+  c.codex.workflow = expand(c.codex.workflow, base);
+  const repositories = Object.fromEntries(
+    Object.entries(c.repositories).map(([id, r]) => [
+      id,
+      {
+        path: expand(r.path, base),
+        worktreeRoot: r.worktree_root
+          ? expand(r.worktree_root, base)
+          : undefined,
+        remote: r.remote,
+      },
+    ]),
+  );
+  return { ...c, repositories };
 }

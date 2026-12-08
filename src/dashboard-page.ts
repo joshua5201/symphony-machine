@@ -423,7 +423,8 @@ export const dashboardPage: string = String.raw`<!doctype html>
         }
       });
       copyRow.append(copy, copyStatus);
-      session.append(element('summary', '', '接手 session'), command, copyRow);
+      const sessionLabel = element('summary', '', '接手 session');
+      session.append(sessionLabel, command, copyRow);
       topline.append(link, mode);
       statuses.append(state, agentStatus);
       tags.append(role, humanReview, noAutoPickup);
@@ -431,7 +432,7 @@ export const dashboardPage: string = String.raw`<!doctype html>
       root.append(topline, title, statuses, tags, times, session);
       return {
         root, link, mode, role, state, agentStatus, humanReview, noAutoPickup, title, tags, times,
-        started, completed, blocked, session, command, copyStatus
+        started, completed, blocked, session, sessionLabel, command, copyStatus
       };
     }
 
@@ -460,6 +461,7 @@ export const dashboardPage: string = String.raw`<!doctype html>
       setText(view.blocked, ticket.blockedAt ? 'Blocked ' + formattedDate(ticket.blockedAt, eventTime) : 'Blocked 時間未知');
       view.times.hidden = view.started.hidden && view.completed.hidden && view.blocked.hidden;
       view.session.hidden = !ticket.resumeCommand;
+      setText(view.sessionLabel, ticket.resumeNode ? '在 ' + ticket.resumeNode + ' 接手 session' : '接手 session');
       const command = ticket.resumeCommand || '';
       if (view.command.value !== command) {
         view.command.value = command;
@@ -592,7 +594,9 @@ export const dashboardPage: string = String.raw`<!doctype html>
       setText(view.tabCount, project.tickets.length);
       view.tabCount.setAttribute('aria-label', project.tickets.length + ' 項工作');
       setText(view.name, project.name);
-      setText(view.repository, project.repository);
+      const routes = project.nodes && Object.entries(project.nodes).map(([stage, node]) =>
+        stage + ' → ' + node.slug + (node.online ? '' : '（離線）')).join(' · ');
+      setText(view.repository, routes ? project.repository + ' ｜ ' + routes : project.repository);
       setText(view.ticketCount, project.tickets.length + ' 項');
       view.ticketFreshness.classList.toggle('stale', project.ticketsStale || !project.ticketsUpdatedAt);
       setText(view.ticketFreshness, !project.ticketsUpdatedAt

@@ -13,7 +13,14 @@ import { CodexRunner, type RunInput, type RunResult } from "./codex.js";
 import type { LinearClient, LinearIssue } from "./linear.js";
 import { Store, type AuthHold, type Job } from "./store.js";
 import { newSessionLabel, SharedAuthError } from "./recovery.js";
+import {
+  NodeCommandError,
+  NodeInterruptedError,
+  NodeUnavailableError,
+  type NodeTransport,
+} from "./node-transport.js";
 import { maintenanceDirections } from "./maintenance.js";
+import { targetKey, targetProjects, targetStateId } from "./targets.js";
 import type { DashboardSnapshot, DashboardTicket } from "./dashboard.js";
 import {
   contract,
@@ -29,6 +36,7 @@ type CiObservation = {
   firstSeenAt: number;
 };
 type MergeCandidate = {
+  repoId?: string;
   issueId: string;
   identifier: string;
   pr: number;
@@ -39,12 +47,18 @@ type MergeGroup = {
   jobId: string;
   candidates: MergeCandidate[];
   order?: string[];
+  attempt?: { id: string; issueId: string; previousSha: string; node: string };
 };
 type MergeObservation = {
   groupId: string;
   previousSha?: string;
   healthySha?: string;
   healthySince?: number;
+};
+type Repair = {
+  repoId: string;
+  issueId: string;
+  sha: string;
 };
 type Sync = {
   id: string;
@@ -62,6 +76,12 @@ class JobFailure extends Error {
     readonly kind?: RunResult["failure"] | "human-input",
   ) {
     super(message);
+  }
+}
+
+class NodeAuthError extends Error {
+  constructor(node: string, error: SharedAuthError) {
+    super(`${node}: ${error.message}`);
   }
 }
 
@@ -110,6 +130,10 @@ export class Machine {
     private log: Log,
     private githubFactory = (r: Repo, prCiInitialized?: PrCiInitialized) =>
       new GitHub(gitConfig(r), undefined, prCiInitialized),
+    private nodeTransport?: Pick<
+      NodeTransport,
+      "status" | "dispatch" | "acknowledge" | "cancel" | "hasCommand"
+    >,
   ) {}
   private github(r: Repo) {
     const delay = r.pr_ci_init_delay_seconds;
@@ -125,11 +149,202 @@ export class Machine {
       return requestedAt >= observation.firstSeenAt + delay * 1000;
     });
   }
+  private get localNode() {
+    return this.config.master?.slug ?? "local";
+  }
+  private assignedNode(r: Repo, role: Job["role"]) {
+    if (role === "maintenance") return this.localNode;
+    return r.nodes?.[role === "execution" ? "lead" : role] ?? this.localNode;
+  }
+  private jobNode(r: Repo, role: Job["role"], job?: Job) {
+    // Jobs created before node routing keep their local sessions and worktrees.
+    return (
+      job?.node ??
+      (job?.threadId || job?.workerThreadId || job?.workspace
+        ? this.localNode
+        : this.assignedNode(r, role))
+    );
+  }
+  private nodeReady(node: string) {
+    return (
+      node === this.localNode ||
+      this.nodeTransport?.status(node).online === true
+    );
+  }
+  private hasNodeOperation(
+    job: Job,
+    kind?: NonNullable<Job["nodeOperation"]>["kind"],
+  ) {
+    return !!(
+      job.node &&
+      job.nodeOperation &&
+      (!kind || job.nodeOperation.kind === kind) &&
+      this.nodeTransport?.hasCommand(job.node, job.nodeOperation.id)
+    );
+  }
+  private hasPendingAgentRun(issueId: string) {
+    return this.store
+      .jobs()
+      .some(
+        (job) =>
+          job.issueId === issueId &&
+          (this.hasNodeOperation(job, "run") ||
+            this.hasNodeOperation(job, "prepare")),
+      );
+  }
+  private saveAgentResult(job: Job, write?: () => void) {
+    const operationId = job.nodeOperation?.id;
+    job.nodeOperation = undefined;
+    if (write) {
+      this.store.transaction(() => {
+        write();
+        this.store.save(job);
+      });
+    } else this.store.save(job);
+    if (job.node && operationId)
+      this.nodeTransport?.acknowledge(job.node, operationId);
+  }
+  private async dispatchJob<T>(
+    r: Repo,
+    job: Job,
+    kind: NonNullable<Job["nodeOperation"]>["kind"],
+    dispatch: (node: string, id: string) => Promise<T>,
+  ): Promise<T> {
+    const node = this.jobNode(r, job.role, job);
+    if (!this.nodeTransport || !this.nodeReady(node))
+      throw new NodeUnavailableError(`Node ${node} is unavailable`);
+    const operation = job.nodeOperation ?? { id: randomUUID(), kind };
+    if (operation.kind !== kind)
+      throw new Error(
+        `Unresolved ${operation.kind} operation for ${job.identifier}`,
+      );
+    job.node = node;
+    job.nodeOperation = operation;
+    this.store.save(job);
+    try {
+      return await dispatch(node, operation.id);
+    } catch (error) {
+      if (error instanceof SharedAuthError)
+        throw new NodeAuthError(node, error);
+      throw error;
+    }
+  }
+  private nodeRepository(r: Repo) {
+    return { repoId: r.id, github: r.github, branch: r.branch };
+  }
+  private async runAgent(
+    r: Repo,
+    job: Job,
+    input: RunInput,
+  ): Promise<RunResult> {
+    if (this.jobNode(r, job.role, job) === this.localNode)
+      return this.runner.run(input);
+    const { cwd, signal, onThread, skills, writableRoots, ...remoteInput } =
+      input;
+    const result = await this.dispatchJob(r, job, "run", (node, id) =>
+      this.nodeTransport!.dispatch(
+        node,
+        id,
+        {
+          ...this.nodeRepository(r),
+          kind: "run",
+          ...(job.role === "execution"
+            ? { issueIdentifier: job.identifier }
+            : {}),
+          input: remoteInput,
+          paths: {
+            repository: cwd,
+            workflow: this.config.codex.workflow,
+            workspace: writableRoots?.[0],
+            executionSkill: skills?.find(
+              (skill) => skill.name === executionSkill.name,
+            )?.path,
+          },
+        },
+        {
+          signal,
+          onThread: (threadId, nodeCwd, nodeCodexCommand) => {
+            job.nodeCwd = nodeCwd;
+            job.nodeCodexCommand = nodeCodexCommand;
+            onThread?.(threadId);
+          },
+        },
+      ),
+    );
+    if (result.failure === "auth")
+      throw new NodeAuthError(job.node!, new SharedAuthError("Codex"));
+    return result;
+  }
+  private async mergeOnNode(
+    r: Repo,
+    id: string,
+    prNumber: number,
+    expectedHead: string,
+    ciInitialized: boolean,
+  ) {
+    const node = this.assignedNode(r, "merge");
+    if (node === this.localNode)
+      return this.github(r).merge(prNumber, expectedHead);
+    if (!this.nodeTransport)
+      throw new NodeUnavailableError(`Node ${node} is unavailable`);
+    return this.dispatchMerge(node, r, id, prNumber, expectedHead, {
+      ciInitialized,
+    });
+  }
+  private async recoverMergeOnNode(
+    r: Repo,
+    id: string,
+    prNumber: number,
+    expectedHead: string,
+    node = this.assignedNode(r, "merge"),
+  ) {
+    if (!this.nodeTransport?.hasCommand(node, id)) return false;
+    await this.dispatchMerge(node, r, id, prNumber, expectedHead, {
+      existingOnly: true,
+    });
+    return true;
+  }
+  private async dispatchMerge(
+    node: string,
+    r: Repo,
+    id: string,
+    prNumber: number,
+    expectedHead: string,
+    options: { ciInitialized?: boolean; existingOnly?: boolean },
+  ) {
+    try {
+      await this.nodeTransport!.dispatch(
+        node,
+        id,
+        {
+          ...this.nodeRepository(r),
+          kind: "merge",
+          prNumber,
+          expectedHead,
+          ...(options.ciInitialized ? { ciInitialized: true } : {}),
+        },
+        { existingOnly: options.existingOnly },
+      );
+    } catch (error) {
+      if (error instanceof SharedAuthError)
+        throw new NodeAuthError(node, error);
+      throw error;
+    }
+  }
+  private acknowledgeNodeOperation(
+    r: Repo,
+    role: Job["role"],
+    id: string,
+    node = this.assignedNode(r, role),
+  ) {
+    this.nodeTransport?.acknowledge(node, id);
+  }
   reload(c: Config) {
     const repositorySettings = (config: Config) =>
       config.repositories.map(({ concurrency, ...settings }) => settings);
     if (
       c.data_dir !== this.config.data_dir ||
+      JSON.stringify(c.master) !== JSON.stringify(this.config.master) ||
       JSON.stringify(c.dashboard) !== JSON.stringify(this.config.dashboard) ||
       JSON.stringify(c.codex) !== JSON.stringify(this.config.codex) ||
       JSON.stringify(c.linear) !== JSON.stringify(this.config.linear) ||
@@ -143,11 +358,14 @@ export class Machine {
       c.merge.group_interval_minutes !==
       this.config.merge.group_interval_minutes
     ) {
-      for (const r of c.repositories) {
-        const next = this.store.get<number>(`merge_next:${r.id}`);
+      const scopes = new Set(
+        c.repositories.map((r) => targetStateId(c, r, this.store)),
+      );
+      for (const scope of scopes) {
+        const next = this.store.get<number>(`merge_next:${scope}`);
         if (next !== undefined)
           this.store.set(
-            `merge_next:${r.id}`,
+            `merge_next:${scope}`,
             next +
               (c.merge.group_interval_minutes -
                 this.config.merge.group_interval_minutes) *
@@ -176,6 +394,10 @@ export class Machine {
   get activeCount() {
     return this.active.size;
   }
+  private stageStatus(r: Repo, role: Job["role"]) {
+    const slug = this.assignedNode(r, role);
+    return { slug, online: this.nodeReady(slug) };
+  }
   dashboard(): DashboardSnapshot {
     const jobs = this.store.jobs();
     const globalAuth = this.authHold("all");
@@ -193,6 +415,13 @@ export class Machine {
         id: r.id,
         name: r.id,
         repository: r.github,
+        nodes: this.config.master
+          ? {
+              lead: this.stageStatus(r, "execution"),
+              review: this.stageStatus(r, "review"),
+              merge: this.stageStatus(r, "merge"),
+            }
+          : undefined,
         paused:
           !!this.authHold(r.id) ||
           this.store.get<boolean>(`pause:${r.id}`) === true,
@@ -301,20 +530,26 @@ export class Machine {
           : agent?.status === "running"
             ? "waiting"
             : (agent?.status ?? null),
-        resumeCommand: agent?.threadId
-          ? [
-              this.config.codex.command,
-              "resume",
-              agent.threadId,
-              "--cd",
-              r.path,
-              ...(agent.workspace && !this.store.get(`cleaned:${agent.id}`)
-                ? ["--add-dir", agent.workspace.path]
-                : []),
-            ]
-              .map(shellArgument)
-              .join(" ")
-          : null,
+        resumeNode:
+          agent?.node && agent.node !== this.localNode ? agent.node : null,
+        resumeCommand:
+          agent?.threadId &&
+          (!agent.node || agent.node === this.localNode || agent.nodeCwd)
+            ? [
+                agent.node && agent.node !== this.localNode
+                  ? (agent.nodeCodexCommand ?? "codex")
+                  : this.config.codex.command,
+                "resume",
+                agent.threadId,
+                "--cd",
+                agent.nodeCwd ?? r.path,
+                ...(agent.workspace && !this.store.get(`cleaned:${agent.id}`)
+                  ? ["--add-dir", agent.workspace.path]
+                  : []),
+              ]
+                .map(shellArgument)
+                .join(" ")
+            : null,
         column,
         state,
         needsHumanReview:
@@ -411,24 +646,83 @@ export class Machine {
         (maintenancePaused && a.job.role === "maintenance")
       )
         a.abort.abort();
+    if (this.nodeTransport) {
+      for (const job of this.store.jobs())
+        if (
+          job.node &&
+          job.nodeOperation?.kind === "run" &&
+          (this.store.get<boolean>("pause:all") ||
+            this.store.get<boolean>(`pause:${job.repo}`))
+        )
+          this.nodeTransport.cancel(job.node, job.nodeOperation.id);
+    }
   }
   async drain() {
     await Promise.allSettled([...this.active.values()].map((a) => a.promise));
     await this.flush();
   }
   recover() {
+    this.recoverSharedTargets();
     for (const j of this.store.jobs())
       if (j.status === "running") {
         j.status = "waiting";
-        if (j.role === "review") j.fingerprint = undefined;
+        if (j.role === "review" && !j.nodeOperation) j.fingerprint = undefined;
         this.store.save(j);
       }
     this.log("recovered", { jobs: this.store.jobs().length });
+  }
+  private recoverSharedTargets() {
+    for (const r of this.config.repositories) {
+      const projects = targetProjects(this.config, r);
+      if (projects.length < 2 || projects[0] !== r) continue;
+      const scope = targetKey(r);
+      const marker = `target_initialized:${scope}`;
+      if (this.store.get(marker)) continue;
+      const previous =
+        projects.find((p) => this.store.get(`merge_observation:${p.id}`)) ??
+        projects.find((p) => this.store.get(`merge_group:${p.id}`)) ??
+        projects.find((p) => this.store.get(`merge_repair_group:${p.id}`)) ??
+        projects.find((p) => this.store.get(`health:${p.id}`));
+      this.store.transaction(() => {
+        if (previous) {
+          for (const prefix of [
+            "health",
+            "target_ci_observation",
+            "merge_next",
+            "merge_group",
+            "merge_repair_group",
+            "merge_observation",
+          ]) {
+            const value = this.store.get(`${prefix}:${previous.id}`);
+            const key = `${prefix}:${scope}`;
+            if (value !== undefined && this.store.get(key) === undefined)
+              this.store.set(key, value);
+          }
+        }
+        this.store.set(marker, true);
+      });
+    }
   }
   private count(role: Job["role"], repo: string) {
     return [...this.active.values()].filter(
       (a) => a.job.role === role && a.job.repo === repo,
     ).length;
+  }
+  private countDispatched(role: Job["role"], repo: string) {
+    // A detached waiter can leave a live turn on the worker.
+    return (
+      this.count(role, repo) +
+      this.store
+        .jobs()
+        .filter(
+          (job) =>
+            job.repo === repo &&
+            job.role === role &&
+            !this.active.has(job.id) &&
+            (this.hasNodeOperation(job, "prepare") ||
+              this.hasNodeOperation(job, "run")),
+        ).length
+    );
   }
   private due(key: string, seconds: number, now: number) {
     if (!this.retryReady(key, now)) return false;
@@ -605,15 +899,24 @@ export class Machine {
       return;
     }
     if (this.stopping) return;
+    const polledTargets = new Set<string>();
     for (const r of this.config.repositories) {
       if (!this.paused("all")) await this.resumeAuth(r.id, r);
       const repositoryPoll = `repo:${r.id}`;
+      const scope = targetStateId(this.config, r, this.store);
+      const pollsTarget =
+        !polledTargets.has(scope) &&
+        targetProjects(this.config, r).find(
+          (project) => !this.paused(project.id),
+        )?.id === r.id;
       if (!this.paused(r.id) && this.retryReady(repositoryPoll, now)) {
+        if (pollsTarget) polledTargets.add(scope);
         let interval = this.config.polling.linear_seconds;
         try {
           if (
+            pollsTarget &&
             this.due(
-              `${r.id}:health`,
+              `${scope}:health`,
               this.config.polling.master_ci_seconds,
               now,
             )
@@ -626,7 +929,7 @@ export class Machine {
           ) {
             interval = this.config.polling.github_seconds;
             await this.cleanup(r);
-            await this.merge(r, completedAt());
+            if (pollsTarget) await this.merge(r, completedAt());
           }
           if (
             this.due(`${r.id}:review`, this.config.polling.review_seconds, now)
@@ -652,6 +955,7 @@ export class Machine {
           // the failed lane's original deadline has not arrived yet.
           for (const key of this.next.keys())
             if (key.startsWith(`${r.id}:`)) this.next.delete(key);
+          if (pollsTarget) this.next.delete(`${scope}:health`);
           const snapshot = this.dashboardState.get(r.id);
           if (snapshot) snapshot.stale = true;
           this.log("poll_error", {
@@ -699,13 +1003,25 @@ export class Machine {
       .catch((error) => {
         j.summary = String(error);
         if (error instanceof SharedAuthError) this.holdForAuth(error, j.repo);
+        const interruptedNode =
+          error instanceof NodeInterruptedError ||
+          error instanceof NodeAuthError;
+        const terminalNodeOperation =
+          interruptedNode ||
+          error instanceof NodeCommandError ||
+          (j.nodeOperation?.kind === "run" && error instanceof JobFailure);
+        const save = () =>
+          terminalNodeOperation ? this.saveAgentResult(j) : this.store.save(j);
         if (
           abort.signal.aborted ||
-          this.runner.failure ||
-          error instanceof SharedAuthError
+          ((!j.node || j.node === this.localNode) && this.runner.failure) ||
+          error instanceof SharedAuthError ||
+          error instanceof NodeUnavailableError ||
+          interruptedNode ||
+          (!terminalNodeOperation && this.hasNodeOperation(j))
         ) {
           j.status = "waiting";
-          this.store.save(j);
+          save();
         } else if (issue && (j.role === "execution" || j.role === "review")) {
           const r = this.config.repositories.find(
             (repo) => repo.id === j.repo,
@@ -718,13 +1034,13 @@ export class Machine {
                 : this.config.polling.review_seconds;
             j.transientRetryAt = Date.now() + interval * 1000;
             j.status = "waiting";
-            this.store.save(j);
+            save();
           } else {
             this.blockJob(r, j, kind);
           }
         } else {
           j.status = "failed";
-          this.store.save(j);
+          save();
         }
         this.log("job_error", {
           job: j.id,
@@ -767,8 +1083,7 @@ export class Machine {
       : "";
     j.status = "blocked";
     j.transientRetryAt = undefined;
-    this.store.transaction(() => {
-      this.store.save(j);
+    this.saveAgentResult(j, () => {
       this.sync({
         issueId: j.issueId,
         state: r.states.blocked,
@@ -790,20 +1105,43 @@ export class Machine {
           (change.fromStates || change.removeLabels?.includes(newSessionLabel)),
       );
   }
-  private runTicket(j: Job, issue: LinearIssue, input: RunInput) {
+  private runTicket(r: Repo, j: Job, issue: LinearIssue, input: RunInput) {
     const fresh = issue.labels.includes(newSessionLabel);
-    return this.runner.run({
+    return this.runAgent(r, j, {
       ...input,
       threadId: fresh ? undefined : j.threadId,
       onThread: (id) => {
+        const changed = j.threadId !== id;
         j.threadId = id;
         this.store.transaction(() => {
           this.store.save(j);
-          if (fresh)
+          if (fresh && changed)
             this.sync({ issueId: issue.id, removeLabels: [newSessionLabel] });
         });
       },
     });
+  }
+  private async includePendingRemoteIssues(
+    r: Repo,
+    role: Job["role"],
+    issues: LinearIssue[],
+  ) {
+    // A worker may have advanced Linear before its result reaches the master.
+    const pending = this.store
+      .jobs()
+      .filter(
+        (job) =>
+          job.repo === r.id &&
+          job.role === role &&
+          !this.active.has(job.id) &&
+          (this.hasNodeOperation(job, "run") ||
+            this.hasNodeOperation(job, "prepare")) &&
+          this.nodeReady(this.jobNode(r, role, job)),
+      );
+    const included = new Set(issues.map((issue) => issue.id));
+    for (const job of pending)
+      if (!included.has(job.issueId))
+        issues.push(await this.linear.getIssue(job.issueId));
   }
   async dependenciesReady(issue: LinearIssue, r: Repo): Promise<boolean> {
     for (const dep of issue.blockedBy) {
@@ -833,9 +1171,21 @@ export class Machine {
           /^https:\/\/github\.com\/([^/]+\/[^/]+)\/pull\/(\d+)/,
         );
         if (!match) return false;
-        const target = this.config.repositories.find(
+        const matches = this.config.repositories.filter(
           (x) => x.github.toLowerCase() === match[1].toLowerCase(),
         );
+        const target =
+          matches.length === 1
+            ? matches[0]
+            : (matches.find((x) => x.project === full.projectId) ??
+              matches.find((x) => this.job(x.id, full.id, "execution")) ??
+              (matches.every(
+                (x) =>
+                  x.branch === matches[0].branch &&
+                  x.states.done === matches[0].states.done,
+              )
+                ? matches[0]
+                : undefined));
         if (!target || full.state !== target.states.done) return false;
         const pr = await this.github(target).pr(Number(match[2]));
         if (pr.state !== "MERGED" || pr.base !== target.branch) return false;
@@ -866,7 +1216,8 @@ export class Machine {
           state: r.states.in_progress,
         })),
       );
-    issues = issues.sort(
+    await this.includePendingRemoteIssues(r, "execution", issues);
+    issues.sort(
       (a, b) =>
         Number(b.title.startsWith("[CI repair]")) -
           Number(a.title.startsWith("[CI repair]")) ||
@@ -875,30 +1226,69 @@ export class Machine {
     );
     for (const issue of issues) {
       if (this.dispatchStopped(r.id)) break;
-      if (this.count("execution", r.id) >= r.concurrency.execution_tickets)
-        break;
       const old = this.job(r.id, issue.id, "execution");
       if (old && this.active.has(old.id)) continue;
       const recovering =
         old?.status === "waiting" && issue.state === r.states.in_progress;
-      if (issue.state !== r.states.todo && !recovering) continue;
-      if (this.skipIssue(issue) || this.pendingTicketRecovery(issue.id))
-        continue;
-      if (old?.transientRetryAt && now < old.transientRetryAt) continue;
-      if (old?.status === "failed" && old.fingerprint === issue.updatedAt)
-        continue;
-      if (old?.workspace && this.store.get(`cleaned:${old.id}`)) continue;
-      if (!(await this.dependenciesReady(issue, r))) continue;
+      const canStart =
+        (issue.state === r.states.todo || recovering) &&
+        !this.skipIssue(issue) &&
+        !this.pendingTicketRecovery(issue.id);
+      const pending =
+        old &&
+        (this.hasNodeOperation(old, "prepare") ||
+          this.hasNodeOperation(old, "run"));
+      if (!this.nodeReady(this.jobNode(r, "execution", old))) continue;
+      if (!pending) {
+        if (!canStart) continue;
+        if (
+          this.countDispatched("execution", r.id) >=
+          r.concurrency.execution_tickets
+        )
+          continue;
+        if (old?.transientRetryAt && now < old.transientRetryAt) continue;
+        if (old?.status === "failed" && old.fingerprint === issue.updatedAt)
+          continue;
+        if (old?.workspace && this.store.get(`cleaned:${old.id}`)) continue;
+        if (!(await this.dependenciesReady(issue, r))) continue;
+      }
       const j = old ?? this.create(r, issue, "execution");
-      j.fingerprint = issue.updatedAt;
+      if (!pending) j.fingerprint = issue.updatedAt;
       this.launch(
         j,
         async (signal) => {
-          const route = routing(c, issue.labels);
+          // The worker retains the original input for an outstanding turn.
+          const route = routing(
+            c,
+            this.hasNodeOperation(j, "run") ? [] : issue.labels,
+          );
           const git = this.github(r);
-          if (!j.workspace) j.workspace = await git.prepare(issue.identifier);
+          if (!j.workspace) {
+            signal.throwIfAborted();
+            if (this.jobNode(r, "execution", j) === this.localNode) {
+              j.workspace = await git.prepare(issue.identifier);
+            } else {
+              j.workspace = await this.dispatchJob(
+                r,
+                j,
+                "prepare",
+                (node, id) =>
+                  this.nodeTransport!.dispatch(node, id, {
+                    ...this.nodeRepository(r),
+                    kind: "prepare",
+                    issueIdentifier: issue.identifier,
+                  }),
+              );
+              this.saveAgentResult(j);
+            }
+          }
+          if (!canStart && !this.hasNodeOperation(j, "run")) {
+            j.status = "waiting";
+            this.store.save(j);
+            return;
+          }
           this.store.save(j);
-          const response = await this.runTicket(j, issue, {
+          const response = await this.runTicket(r, j, issue, {
             title: `${issue.identifier} · Lead`,
             cwd: r.path,
             writableRoots: [j.workspace.path],
@@ -917,7 +1307,7 @@ export class Machine {
           });
           if (response.outcome === "interrupted") {
             j.status = "waiting";
-            this.store.save(j);
+            this.saveAgentResult(j);
             return;
           }
           if (response.outcome !== "completed")
@@ -944,10 +1334,34 @@ export class Machine {
             this.blockJob(r, j);
             return;
           }
-          this.store.save(j);
+          this.saveAgentResult(j);
         },
         issue,
       );
+    }
+  }
+  private async leadWorktreeStatus(r: Repo, job: Job) {
+    const node = this.jobNode(r, "execution", job);
+    if (node === this.localNode)
+      return this.githubFactory(r).worktreeStatus(job.workspace!.path);
+    if (!this.nodeTransport || !this.nodeReady(node)) return;
+    const key = `review_worktree_check:${job.id}`;
+    const id = this.store.get<string>(key) ?? randomUUID();
+    this.store.set(key, id);
+    try {
+      const status = await this.nodeTransport.dispatch(node, id, {
+        ...this.nodeRepository(r),
+        kind: "worktree-status",
+        issueIdentifier: job.identifier,
+      });
+      this.store.set(key, null);
+      this.nodeTransport.acknowledge(node, id);
+      return status;
+    } catch (error) {
+      if (error instanceof NodeUnavailableError) return;
+      this.store.set(key, null);
+      this.nodeTransport.acknowledge(node, id);
+      throw error;
     }
   }
   private async reviews(r: Repo, now: number) {
@@ -957,15 +1371,29 @@ export class Machine {
       project: r.project,
       state: r.states.review,
     });
+    await this.includePendingRemoteIssues(r, "review", issues);
     for (const issue of issues) {
+      const old = this.job(r.id, issue.id, "review");
+      if (old && this.active.has(old.id)) continue;
+      const pending = old && this.hasNodeOperation(old, "run");
       if (
-        this.count("review", r.id) + this.count("merge", r.id) >=
-        r.concurrency.reviews
+        !pending &&
+        this.countDispatched("review", r.id) +
+          this.countDispatched("merge", r.id) >=
+          r.concurrency.reviews
       )
-        break;
-      if (this.skipIssue(issue) || this.pendingTicketRecovery(issue.id))
         continue;
       const execution = this.job(r.id, issue.id, "execution");
+      if (
+        !pending &&
+        (this.skipIssue(issue) ||
+          this.pendingTicketRecovery(issue.id) ||
+          (execution &&
+            (this.active.has(execution.id) ||
+              this.hasNodeOperation(execution, "prepare") ||
+              this.hasNodeOperation(execution, "run"))))
+      )
+        continue;
       const own = issue.prUrls
         .map((u) =>
           u.match(
@@ -975,46 +1403,81 @@ export class Machine {
           ),
         )
         .find(Boolean);
-      const number = execution?.prNumber ?? (own ? Number(own[1]) : undefined);
-      if (!number) continue;
-      const git = this.github(r);
-      const pr = await git.pr(number);
-      if (pr.state !== "OPEN" || pr.base !== r.branch || pr.draft) continue;
-      const old = this.job(r.id, issue.id, "review");
-      if (old && this.active.has(old.id)) continue;
-      if (old?.transientRetryAt && now < old.transientRetryAt) continue;
-      const context = await git.reviewContext(number);
-      const fingerprint = JSON.stringify([
-        pr.head,
-        issue.title,
-        issue.description,
-        issue.labels.filter((label) => label !== newSessionLabel),
-        context.fingerprint,
-      ]);
-      if (
-        old?.fingerprint === fingerprint &&
-        old.status !== "blocked" &&
-        old.status !== "waiting"
-      )
-        continue;
-      if (!prChecksReady(pr)) {
-        if (pr.checks === "failure")
+      const number = pending
+        ? old.prNumber
+        : (execution?.prNumber ?? (own ? Number(own[1]) : undefined));
+      if (!number) {
+        if (execution?.workspace)
           this.sync({
             issueId: issue.id,
+            fromStates: [r.states.review],
             state: r.states.todo,
-            comment: `PR #${number} CI failed on ${pr.head}; Lead must repair the failure within the existing contract before independent review.`,
+            comment:
+              "No delivery PR found. Push the ticket branch and link its PR before requesting review.",
           });
-        // Pending/missing CI is polled by code, not an agent-level blocker.
         continue;
       }
+      const git = this.github(r);
       const j = old ?? this.create(r, issue, "review");
-      j.fingerprint = fingerprint;
-      j.prNumber = number;
-      j.head = pr.head;
+      if (!pending) {
+        if (old?.transientRetryAt && now < old.transientRetryAt) continue;
+        const pr = await git.pr(number);
+        if (pr.state !== "OPEN" || pr.base !== r.branch || pr.draft) continue;
+        const context = await git.reviewContext(number);
+        const fingerprint = JSON.stringify([
+          pr.head,
+          issue.title,
+          issue.description,
+          issue.labels.filter((label) => label !== newSessionLabel),
+          context.fingerprint,
+        ]);
+        if (
+          old?.fingerprint === fingerprint &&
+          old.status !== "blocked" &&
+          old.status !== "waiting"
+        )
+          continue;
+        if (execution?.workspace) {
+          const status = await this.leadWorktreeStatus(r, execution);
+          if (!status) continue;
+          if (
+            !status.clean ||
+            status.head !== pr.head ||
+            pr.branch !== execution.workspace.branch
+          ) {
+            this.sync({
+              issueId: issue.id,
+              fromStates: [r.states.review],
+              state: r.states.todo,
+              comment: `Delivery check for PR #${number}: Lead worktree ${status.clean ? "clean" : "has uncommitted changes"}, local HEAD ${status.head}; PR branch ${pr.branch} at ${pr.head}. Commit and push intended changes to ${execution.workspace.branch}, then verify CI before requesting review.`,
+            });
+            continue;
+          }
+        }
+        if (!prChecksReady(pr)) {
+          if (pr.checks === "failure")
+            this.sync({
+              issueId: issue.id,
+              state: r.states.todo,
+              comment: `PR #${number} CI failed on ${pr.head}; Lead must repair the failure within the existing contract before independent review.`,
+            });
+          // Pending/missing CI is polled by code, not an agent-level blocker.
+          continue;
+        }
+        j.fingerprint = fingerprint;
+        j.prNumber = number;
+        j.head = pr.head;
+      }
+      if (!this.nodeReady(this.jobNode(r, "review", j))) continue;
+      const [head, title, description] = JSON.parse(j.fingerprint!) as [
+        string,
+        string,
+        string,
+      ];
       this.launch(
         j,
         async (signal) => {
-          const response = await this.runTicket(j, issue, {
+          const response = await this.runTicket(r, j, issue, {
             title: `${issue.identifier} · Review`,
             cwd: r.path,
             developerInstructions: contract(this.config, r),
@@ -1023,7 +1486,7 @@ export class Machine {
               r,
               issue,
               number,
-              pr.head,
+              head,
               j.reviewedHead,
             ),
             ...this.config.codex.review,
@@ -1032,7 +1495,7 @@ export class Machine {
           if (response.outcome === "interrupted") {
             j.status = "waiting";
             j.fingerprint = undefined;
-            this.store.save(j);
+            this.saveAgentResult(j);
             return;
           }
           if (response.outcome !== "completed" || !response.result)
@@ -1049,17 +1512,17 @@ export class Machine {
             current.base !== r.branch ||
             current.draft ||
             !prChecksReady(current) ||
-            current.head !== pr.head ||
-            latestIssue.description !== issue.description ||
-            latestIssue.title !== issue.title ||
+            current.head !== head ||
+            latestIssue.description !== description ||
+            latestIssue.title !== title ||
             latestIssue.state !== r.states.review ||
             this.skipIssue(latestIssue)
           ) {
             j.fingerprint = undefined;
-            this.store.save(j);
+            this.saveAgentResult(j);
             return;
           }
-          j.reviewedHead = pr.head;
+          j.reviewedHead = head;
           j.fingerprint = JSON.stringify([
             current.head,
             latestIssue.title,
@@ -1095,17 +1558,19 @@ export class Machine {
               state: r.states.blocked,
               comment: result.summary,
             });
-          } else throw new Error(`Invalid review decision: ${result.decision}`);
-          this.store.save(j);
+          } else
+            throw new JobFailure(`Invalid review decision: ${result.decision}`);
+          this.saveAgentResult(j);
         },
         issue,
       );
     }
   }
   private async refreshTargetHealth(r: Repo, git = this.github(r)) {
+    const scope = targetStateId(this.config, r, this.store);
     const sha = await git.targetCommit();
     const now = Date.now();
-    const key = `target_ci_observation:${r.id}`;
+    const key = `target_ci_observation:${scope}`;
     let observation = this.store.get<CiObservation>(key);
     if (observation?.sha !== sha) {
       observation = { sha, firstSeenAt: now };
@@ -1123,79 +1588,146 @@ export class Machine {
       )
         health.status = "pending";
     }
-    this.store.set(`health:${r.id}`, health);
+    this.store.set(`health:${scope}`, health);
     return health;
   }
   private async health(r: Repo) {
+    const scope = targetStateId(this.config, r, this.store);
+    const projects = targetProjects(this.config, r);
     const h = await this.refreshTargetHealth(r);
     if (h.status !== "failure") return;
-    const key = `incident:${r.id}:${h.sha}`;
-    if (this.store.get(key)) return;
-    const title = `[CI repair] ${r.id} ${h.sha.slice(0, 12)}`;
-    const existing = (
-      await this.linear.listIssues({ team: r.team, project: r.project })
-    ).find((i) => i.title === title);
-    const issue =
-      existing ??
-      (await this.linear.createIssue({
-        team: r.team,
-        project: r.project,
-        title,
-        state: r.states.todo,
+    const key = `incident:${scope}:${h.sha}`;
+    const previous = this.store.get<string | Repair>(key);
+    if (previous) {
+      this.store.set(`repair:${scope}`, previous);
+      return;
+    }
+    const title = (name: string) => `[CI repair] ${name} ${h.sha.slice(0, 12)}`;
+    const sharedTitle = title(`${r.github.toLowerCase()}:${r.branch}`);
+    let repair: Repair | undefined;
+    let identifier: string | undefined;
+    for (const project of projects) {
+      const legacy = this.store.get<string>(`incident:${project.id}:${h.sha}`);
+      if (typeof legacy === "string") {
+        repair = { issueId: legacy, repoId: project.id, sha: h.sha };
+        break;
+      }
+      const existing = (
+        await this.linear.listIssues({
+          team: project.team,
+          project: project.project,
+        })
+      ).find((i) => i.title === title(project.id) || i.title === sharedTitle);
+      if (existing) {
+        repair = { issueId: existing.id, repoId: project.id, sha: h.sha };
+        identifier = existing.identifier;
+        break;
+      }
+    }
+    if (!repair) {
+      const project =
+        projects.find((p) => p.auto_merge && !this.dispatchStopped(p.id)) ?? r;
+      const issue = await this.linear.createIssue({
+        team: project.team,
+        project: project.project,
+        title: projects.length === 1 ? title(project.id) : sharedTitle,
+        state: project.states.todo,
         description: `The configured required CI failed on ${r.branch} commit ${h.sha}. ${h.url ?? ""}\nDiagnose logs using gh; restore the existing contract without broadening scope. If the test stage failed and the repository provides a test-only recovery path, use it. Verify the original failure is resolved before handing off or closing the repair. Reuse bounded CI retries only for evidenced transient failure. No automatic revert, deployment, or credential changes. Escalate decisions requiring the owner. Acceptance: required checks pass on the current target. If no PR is needed, use the shared workflow's CI repair completion conditions. This ticket is authorized as a master-CI repair. New commits may supersede this failure: recheck current target before changing code.`,
-      }));
-    this.store.set(key, issue.id);
-    this.store.set(`repair:${r.id}`, issue.id);
+      });
+      repair = { issueId: issue.id, repoId: project.id, sha: h.sha };
+      identifier = issue.identifier;
+    }
+    this.store.transaction(() => {
+      this.store.set(key, repair);
+      this.store.set(`repair:${scope}`, repair);
+    });
     this.log("master_ci_failed", {
-      repo: r.id,
+      repo: repair.repoId,
       sha: h.sha,
-      issue: issue.identifier,
+      issue: identifier ?? repair.issueId,
     });
   }
+  private currentRepair(r: Repo, health: TargetHealth): Repair | undefined {
+    const scope = targetStateId(this.config, r, this.store);
+    const repair = this.store.get<Repair | string>(`repair:${scope}`);
+    if (typeof repair === "string")
+      return { repoId: r.id, issueId: repair, sha: health.sha };
+    return repair?.sha === health.sha ? repair : undefined;
+  }
   private async merge(r: Repo, now = Date.now()) {
-    if (!r.auto_merge || this.dispatchStopped(r.id)) return;
-    const health = this.store.get<TargetHealth>(`health:${r.id}`);
+    if (this.dispatchStopped(r.id)) return;
+    const projects = targetProjects(this.config, r);
+    const eligible = projects.filter(
+      (project) => project.auto_merge && !this.dispatchStopped(project.id),
+    );
+    if (!eligible.length) return;
+    const scope = targetStateId(this.config, r, this.store);
+    const health = this.store.get<TargetHealth>(`health:${scope}`);
     if (!health) return;
     const interval = this.config.merge.group_interval_minutes * 60000;
-    const next = this.store.get<number>(`merge_next:${r.id}`) ?? now;
+    const next = this.store.get<number>(`merge_next:${scope}`) ?? now;
     const scheduled = now >= next;
     if (scheduled)
       this.store.set(
-        `merge_next:${r.id}`,
+        `merge_next:${scope}`,
         next + (Math.floor((now - next) / interval) + 1) * interval,
       );
 
-    const key = `merge_group:${r.id}`;
-    const repairKey = `merge_repair_group:${r.id}`;
+    const key = `merge_group:${scope}`;
+    const repairKey = `merge_repair_group:${scope}`;
     let group = this.store.get<MergeGroup | null>(key);
     let repairGroup = this.store.get<MergeGroup | null>(repairKey);
     // Advancing the schedule above skips busy boundaries without a catch-up run.
-    if (this.count("merge", r.id)) return;
+    if (projects.some((project) => this.count("merge", project.id))) return;
+
+    // A dispatched operation remains the only merge until GitHub or its
+    // worker confirms what happened, including while a repair is Ready.
+    if (repairGroup?.attempt || group?.attempt) {
+      await this.processMergeGroup(
+        r,
+        repairGroup?.attempt ? repairKey : key,
+        repairGroup?.attempt ? repairGroup : group!,
+        now,
+      );
+      return;
+    }
+    for (const [groupKey, planned] of [
+      [key, group],
+      [repairKey, repairGroup],
+    ] as const) {
+      if (!planned || planned.order !== undefined) continue;
+      const { jobId } = planned;
+      const planner = this.store.jobs().find((job) => job.id === jobId)!;
+      if (this.hasNodeOperation(planner, "run")) {
+        await this.processMergeGroup(r, groupKey, planned, now);
+        return;
+      }
+    }
 
     if (health.missingRuns !== undefined) {
-      const ready = await this.linear.listIssues({
-        team: r.team,
-        project: r.project,
-        state: r.states.ready_to_merge,
-      });
-      const candidates = await this.mergeCandidates(r, ready);
+      const candidates = await this.readyMergeCandidates(eligible);
       if (candidates.length) {
         // Recheck the current target before reporting cached poll evidence to Linear.
         const latest = await this.refreshTargetHealth(r);
         if (latest.sha === health.sha && latest.missingRuns !== undefined)
-          for (const candidate of candidates)
-            await this.blockMissingTargetCi(
-              r,
-              candidate.issueId,
-              latest.sha,
-              latest.missingRuns,
-            );
+          for (const candidate of candidates) {
+            const project = eligible.find((p) => p.id === candidate.repoId)!;
+            if (!this.dispatchStopped(project.id))
+              await this.blockMissingTargetCi(
+                project,
+                candidate.issueId,
+                latest.sha,
+                latest.missingRuns,
+              );
+          }
       }
       return;
     }
 
     if (health.status === "failure" && !repairGroup) {
-      const repairId = this.store.get<string>(`repair:${r.id}`);
+      const repair = this.currentRepair(r, health);
+      const repairId = repair?.issueId;
+      const project = eligible.find((p) => p.id === repair?.repoId);
       if (repairId && group?.order?.includes(repairId)) {
         await this.processMergeGroup(r, key, group, now, repairId);
         return;
@@ -1203,12 +1735,12 @@ export class Machine {
       const repairPlanning =
         group?.order === undefined &&
         group?.candidates.some((candidate) => candidate.issueId === repairId);
-      if (repairId && !repairPlanning) {
-        const candidates = await this.mergeCandidates(r, [
+      if (repairId && project && !repairPlanning) {
+        const candidates = await this.mergeCandidates(project, [
           await this.linear.getIssue(repairId),
         ]);
         if (candidates.length)
-          repairGroup = this.createMergeGroup(r, repairKey, candidates);
+          repairGroup = this.createMergeGroup(project, repairKey, candidates);
       }
     }
     // Repair is an exception to admission timing, never to planning/review/checks.
@@ -1221,15 +1753,29 @@ export class Machine {
       return;
     }
     if (!scheduled) return;
-    const ready = await this.linear.listIssues({
-      team: r.team,
-      project: r.project,
-      state: r.states.ready_to_merge,
-    });
-    const candidates = await this.mergeCandidates(r, ready);
+    const candidates = await this.readyMergeCandidates(eligible);
     if (!candidates.length) return;
-    group = this.createMergeGroup(r, key, candidates);
+    const repairId = this.currentRepair(r, health)?.issueId;
+    candidates.sort(
+      (a, b) =>
+        Number(b.issueId === repairId) - Number(a.issueId === repairId) ||
+        a.identifier.localeCompare(b.identifier),
+    );
+    group = this.createMergeGroup(eligible[0], key, candidates);
     await this.processMergeGroup(r, key, group, now);
+  }
+  private async readyMergeCandidates(projects: Repo[]) {
+    const candidates: MergeCandidate[] = [];
+    for (const project of projects) {
+      if (this.dispatchStopped(project.id)) continue;
+      const ready = await this.linear.listIssues({
+        team: project.team,
+        project: project.project,
+        state: project.states.ready_to_merge,
+      });
+      candidates.push(...(await this.mergeCandidates(project, ready)));
+    }
+    return candidates;
   }
   private async blockMissingTargetCi(
     r: Repo,
@@ -1305,6 +1851,7 @@ export class Machine {
       if (
         issue.state !== r.states.ready_to_merge ||
         this.skipIssue(issue, true) ||
+        this.hasPendingAgentRun(issue.id) ||
         [...this.active.values()].some((a) => a.job.issueId === issue.id)
       )
         continue;
@@ -1341,24 +1888,21 @@ export class Machine {
       if (pr.mergeable !== "MERGEABLE" || !prChecksReady(pr)) continue;
       if (!(await this.dependenciesReady(issue, r))) continue;
       candidates.push({
+        repoId: r.id,
         issueId: issue.id,
         identifier: issue.identifier,
         pr: number,
         head: pr.head,
       });
     }
-    return candidates.sort(
-      (a, b) =>
-        Number(b.issueId === this.store.get(`repair:${r.id}`)) -
-          Number(a.issueId === this.store.get(`repair:${r.id}`)) ||
-        a.identifier.localeCompare(b.identifier),
-    );
+    return candidates;
   }
   private async observeMerge(r: Repo, now: number) {
-    const key = `merge_observation:${r.id}`;
+    const scope = targetStateId(this.config, r, this.store);
+    const key = `merge_observation:${scope}`;
     const observation = this.store.get<MergeObservation | null>(key);
     if (!observation) return true;
-    let health = this.store.get<TargetHealth>(`health:${r.id}`)!;
+    let health = this.store.get<TargetHealth>(`health:${scope}`)!;
     // Recheck live facts when the observation window expires, including the last PR.
     if (
       observation.healthySince !== undefined &&
@@ -1398,21 +1942,44 @@ export class Machine {
     now: number,
     repairOnly?: string,
   ) {
+    const scope = targetStateId(this.config, r, this.store);
+    const projects = targetProjects(this.config, r);
+    const j = this.store.jobs().find((job) => job.id === group.jobId)!;
     if (group.order === undefined) {
+      const planner = projects.find((project) => project.id === j.repo);
+      if (!planner || !planner.auto_merge) {
+        this.store.set(key, null);
+        return;
+      }
       if (
-        this.count("merge", r.id) + this.count("review", r.id) >=
-        r.concurrency.reviews
+        this.dispatchStopped(planner.id) ||
+        !this.nodeReady(this.jobNode(planner, "merge", j)) ||
+        (!this.hasNodeOperation(j, "run") &&
+          this.countDispatched("merge", planner.id) +
+            this.countDispatched("review", planner.id) >=
+            planner.concurrency.reviews)
       )
         return;
-      const j = this.store.jobs().find((job) => job.id === group.jobId)!;
+      const projectStates = projects
+        .filter((project) =>
+          group.candidates.some(
+            (candidate) => (candidate.repoId ?? j.repo) === project.id,
+          ),
+        )
+        .map(({ id, team, project, states }) => ({
+          id,
+          team,
+          project,
+          states,
+        }));
       this.launch(j, async (signal) => {
-        const response = await this.runner.run({
+        const response = await this.runAgent(planner, j, {
           threadId: j.threadId,
-          cwd: r.path,
-          title: `${r.id} · Merge planning`,
-          developerInstructions: contract(this.config, r),
-          prompt: `${contract(this.config, r)}
-You are the Merge planning agent for group ${group.id}, separate from the programmatic coordinator that executes merges. Linear ${r.states.ready_to_merge} is the authoritative completed-review handoff, including when needs-human remains. This group has fixed membership, even for a single candidate. Decide which candidates should merge and in which order. The coordinator retains this order across individual merges; later Ready PRs wait for a later group. Read related Linear issues and relevant PR changes as needed. Prioritize CI repair, dependencies and product priorities. Assess overlap and concrete integration risks between these changes (interfaces, data/migrations, shared behavior and delivery order as applicable); do not repeat the independent code review or introduce style/extra-scope requirements. If a candidate needs actionable work or has an identified unavailable prerequisite, record a concise finding and PR evidence link on its Linear ticket and return it to ${r.states.todo} or ${r.states.blocked} respectively; human decision blockers also need an explicit escalation and ${this.config.linear.needs_human_label}. Normal pending CI is polled by the coordinator, not a reason to mark Blocked. Do not merge, update/rebase branches, resolve conflicts, or edit code. Conflicts return to Todo for the original Lead. When returning Ready work to Todo, remove the resolved needs-human label so it can resume; retain it only for a new unresolved human question. Do not repeat review based on timestamps or missing local approval records. Return decision done and issueIds in merge order (a subset is permitted), with rationale in summary. Candidates: ${JSON.stringify(group.candidates)}`,
+          cwd: planner.path,
+          title: `${planner.id} · Merge planning`,
+          developerInstructions: contract(this.config, planner),
+          prompt: `${contract(this.config, planner)}
+You are the Merge planning agent for group ${group.id}, separate from the programmatic coordinator that executes merges. The candidate's project's Ready to merge status is the authoritative completed-review handoff, including when needs-human remains. This group has fixed membership, even for a single candidate. Decide which candidates should merge and in which order. The coordinator retains this order across individual merges; later Ready PRs wait for a later group. Read related Linear issues and relevant PR changes as needed. Prioritize CI repair, dependencies and product priorities. Assess overlap and concrete integration risks between these changes (interfaces, data/migrations, shared behavior and delivery order as applicable); do not repeat the independent code review or introduce style/extra-scope requirements. If a candidate needs actionable work or has an identified unavailable prerequisite, record a concise finding and PR evidence link on its Linear ticket and use its project mapping for the Todo or Blocked transition respectively; human decision blockers also need an explicit escalation and ${this.config.linear.needs_human_label}. Normal pending CI is polled by the coordinator, not a reason to mark Blocked. Do not merge, update/rebase branches, resolve conflicts, or edit code. Conflicts return to Todo for the original Lead. When returning Ready work to Todo, remove the resolved needs-human label so it can resume; retain it only for a new unresolved human question. Do not repeat review based on timestamps or missing local approval records. Return decision done and issueIds in merge order (a subset is permitted), with rationale in summary. Candidate project mappings: ${JSON.stringify(projectStates)}. Candidates: ${JSON.stringify(group.candidates)}`,
           ...this.config.codex.review,
           signal,
           onThread: (id) => {
@@ -1422,7 +1989,7 @@ You are the Merge planning agent for group ${group.id}, separate from the progra
         });
         if (response.outcome === "interrupted") {
           j.status = "waiting";
-          this.store.save(j);
+          this.saveAgentResult(j);
           return;
         }
         if (
@@ -1441,14 +2008,13 @@ You are the Merge planning agent for group ${group.id}, separate from the progra
               !group.candidates.some((candidate) => candidate.issueId === id),
           )
         )
-          throw new Error(
+          throw new JobFailure(
             "Merge planner returned unknown or duplicate candidates",
           );
         group.order = order;
-        this.store.set(key, group);
         j.status = "done";
         j.summary = response.result.summary;
-        this.store.save(j);
+        this.saveAgentResult(j, () => this.store.set(key, group));
       });
       return;
     }
@@ -1457,96 +2023,168 @@ You are the Merge planning agent for group ${group.id}, separate from the progra
       this.log("merge_group_finished", { repo: r.id, group: group.id });
     };
     const ownsObservation = () =>
-      this.store.get<MergeObservation | null>(`merge_observation:${r.id}`)
+      this.store.get<MergeObservation | null>(`merge_observation:${scope}`)
         ?.groupId === group.id;
     if (!group.order.length && !ownsObservation()) {
       finish();
       return;
     }
-    const health = this.store.get<TargetHealth>(`health:${r.id}`)!;
-    const repairId = this.store.get<string>(`repair:${r.id}`);
+    const health = this.store.get<TargetHealth>(`health:${scope}`)!;
+    const repairId = this.currentRepair(r, health)?.issueId;
     const repair =
       health.status === "failure" && group.order.includes(repairId ?? "");
-    if (!repair && !(await this.observeMerge(r, now))) return;
-    const order = repairOnly
-      ? group.order.filter((id) => id === repairOnly)
-      : group.order;
+    if (!group.attempt && !repair && !(await this.observeMerge(r, now))) return;
+    const only = group.attempt?.issueId ?? repairOnly;
+    const order = only ? group.order.filter((id) => id === only) : group.order;
     const consume = (id: string) => {
       group.order = group.order!.filter((candidate) => candidate !== id);
       this.store.set(key, group);
     };
     for (const id of [...order]) {
       const d = group.candidates.find((candidate) => candidate.issueId === id)!;
-      if ([...this.active.values()].some((a) => a.job.issueId === id)) return;
+      const project = projects.find(
+        (candidate) => candidate.id === (d.repoId ?? j.repo),
+      );
+      if (!project) {
+        if (group.attempt)
+          throw new Error(
+            `The project with pending merge for ${d.identifier} is no longer configured`,
+          );
+        consume(id);
+        continue;
+      }
+      if (
+        !group.attempt &&
+        (this.hasPendingAgentRun(id) ||
+          [...this.active.values()].some((a) => a.job.issueId === id))
+      )
+        return;
       const issue = await this.linear.getIssue(id);
-      const git = this.github(r);
-      const pr = await git.pr(d.pr);
-      if (pr.base !== r.branch || pr.state === "CLOSED" || pr.draft) {
+      const git = this.github(project);
+      let pr = await git.pr(d.pr);
+      if (group.attempt && pr.state !== "MERGED") {
+        let recovered: boolean;
+        try {
+          recovered = await this.recoverMergeOnNode(
+            project,
+            group.attempt.id,
+            d.pr,
+            d.head,
+            group.attempt.node,
+          );
+        } catch (error) {
+          if (error instanceof NodeUnavailableError) return;
+          this.clearFailedMergeAttempt(project, key, group, error);
+          throw error;
+        }
+        if (recovered) {
+          pr = await git.pr(d.pr);
+          if (pr.state !== "MERGED")
+            throw new Error("Merge command returned without confirmed merge");
+        } else {
+          delete group.attempt;
+          this.store.set(key, group);
+          return;
+        }
+      }
+      if (pr.base !== project.branch || pr.state === "CLOSED" || pr.draft) {
+        if (group.attempt)
+          throw new Error(
+            "Pending merge no longer targets the configured integration branch",
+          );
         consume(id);
         continue;
       }
       if (pr.state === "MERGED") {
-        await this.refreshTargetHealth(r, git);
-        await this.merged(r, issue, pr);
-        this.store.set(`merge_observation:${r.id}`, { groupId: group.id });
-        consume(id);
+        const latest = await this.refreshTargetHealth(project, git);
+        await this.recordGroupMerge(
+          project,
+          scope,
+          key,
+          group,
+          issue,
+          pr,
+          latest,
+        );
         return;
       }
       if (
-        issue.state !== r.states.ready_to_merge ||
+        !project.auto_merge ||
+        issue.state !== project.states.ready_to_merge ||
         this.skipIssue(issue, true)
       ) {
         consume(id);
         continue;
       }
+      if (
+        this.dispatchStopped(project.id) ||
+        !this.nodeReady(this.assignedNode(project, "merge"))
+      )
+        return;
       if (pr.head !== d.head) {
         this.returnMergeToLead(
-          r,
+          project,
           issue,
-          `PR #${d.pr} head changed after merge planning started. Lead must verify affected changes at ${pr.head} and return to ${r.states.review}.`,
+          `PR #${d.pr} head changed after merge planning started. Lead must verify affected changes at ${pr.head} and return to ${project.states.review}.`,
         );
         consume(id);
         continue;
       }
       if (pr.mergeable === "CONFLICTING" || pr.checks === "failure") {
         this.returnMergeToLead(
-          r,
+          project,
           issue,
           pr.mergeable === "CONFLICTING"
-            ? `PR #${d.pr} conflicts with ${r.branch}. Lead must resolve conflicts in the existing branch/PR and verify affected changes before returning to ${r.states.review}.`
+            ? `PR #${d.pr} conflicts with ${project.branch}. Lead must resolve conflicts in the existing branch/PR and verify affected changes before returning to ${project.states.review}.`
             : `PR #${d.pr} CI failed on ${pr.head}; Lead must inspect and repair the failure in the existing branch/PR.`,
         );
         consume(id);
         continue;
       }
       if (pr.mergeable !== "MERGEABLE" || !prChecksReady(pr)) return;
-      if (!(await this.dependenciesReady(issue, r))) return;
+      if (!(await this.dependenciesReady(issue, project))) return;
       const isRepair = id === repairId;
-      const current = this.store.get<TargetHealth>(`health:${r.id}`)!;
+      const current = this.store.get<TargetHealth>(`health:${scope}`)!;
       if (
         current.status !== "success" &&
         !(current.status === "failure" && isRepair)
       )
         return;
-      const latest = await this.refreshTargetHealth(r, git);
+      const latest = await this.refreshTargetHealth(project, git);
       if (
         latest.status !== "success" &&
         !(latest.status === "failure" && isRepair)
       )
         return;
       if (latest.sha !== current.sha) return;
-      if (this.dispatchStopped(r.id)) return;
-      await git.merge(d.pr, d.head);
+      if (this.dispatchStopped(project.id)) return;
+      group.attempt = {
+        id: randomUUID(),
+        issueId: id,
+        previousSha: latest.sha,
+        node: this.assignedNode(project, "merge"),
+      };
+      this.store.set(key, group);
+      try {
+        await this.mergeOnNode(
+          project,
+          group.attempt.id,
+          d.pr,
+          d.head,
+          pr.checks === "none",
+        );
+      } catch (error) {
+        if (error instanceof NodeUnavailableError) return;
+        this.clearFailedMergeAttempt(project, key, group, error);
+        throw error;
+      }
       const merged = await git.pr(d.pr);
       if (merged.state !== "MERGED")
         throw new Error("Merge command returned without confirmed merge");
-      await this.merged(r, issue, merged);
-      this.store.set(`merge_observation:${r.id}`, {
-        groupId: group.id,
-        previousSha: latest.sha,
+      await this.recordGroupMerge(project, scope, key, group, issue, merged, {
+        sha: "",
+        status: "pending",
       });
-      consume(id);
-      this.store.set(`health:${r.id}`, { sha: "", status: "pending" });
       return;
     }
     if (
@@ -1554,6 +2192,50 @@ You are the Merge planning agent for group ${group.id}, separate from the progra
       (!ownsObservation() || (await this.observeMerge(r, now)))
     )
       finish();
+  }
+  private clearFailedMergeAttempt(
+    project: Repo,
+    key: string,
+    group: MergeGroup,
+    error: unknown,
+  ) {
+    const { id, node } = group.attempt!;
+    if (
+      node !== this.localNode &&
+      !(
+        error instanceof NodeInterruptedError ||
+        error instanceof NodeCommandError ||
+        error instanceof NodeAuthError
+      )
+    )
+      return;
+    delete group.attempt;
+    this.store.set(key, group);
+    this.acknowledgeNodeOperation(project, "merge", id, node);
+  }
+  private async recordGroupMerge(
+    project: Repo,
+    scope: string,
+    key: string,
+    group: MergeGroup,
+    issue: LinearIssue,
+    pr: PrInfo,
+    health: TargetHealth,
+  ) {
+    const attempt = group.attempt;
+    await this.merged(project, issue, pr);
+    this.store.transaction(() => {
+      this.store.set(`health:${scope}`, health);
+      this.store.set(`merge_observation:${scope}`, {
+        groupId: group.id,
+        previousSha: attempt?.previousSha,
+      });
+      delete group.attempt;
+      group.order = group.order!.filter((id) => id !== issue.id);
+      this.store.set(key, group);
+    });
+    if (attempt)
+      this.acknowledgeNodeOperation(project, "merge", attempt.id, attempt.node);
   }
   private async merged(r: Repo, issue: LinearIssue, pr: PrInfo) {
     if (pr.state !== "MERGED" || pr.base !== r.branch)
@@ -1575,9 +2257,15 @@ You are the Merge planning agent for group ${group.id}, separate from the progra
       .filter(
         (j) => j.repo === r.id && j.role === "execution" && j.workspace,
       )) {
-      if ([...this.active.values()].some((a) => a.job.issueId === j.issueId))
+      if (this.dispatchStopped(r.id)) return;
+      if (
+        this.hasPendingAgentRun(j.issueId) ||
+        [...this.active.values()].some((a) => a.job.issueId === j.issueId)
+      )
         continue;
       if (this.store.get(`cleaned:${j.id}`)) continue;
+      const node = this.jobNode(r, "execution", j);
+      if (!this.nodeReady(node)) continue;
       const git = this.github(r);
       const pr = j.prNumber
         ? await git.pr(j.prNumber)
@@ -1594,13 +2282,42 @@ You are the Merge planning agent for group ${group.id}, separate from the progra
         await this.merged(r, issue, pr);
       }
       try {
-        await git.cleanup(j.workspace!, pr.number);
-        this.store.set(`cleaned:${j.id}`, true);
+        if (this.dispatchStopped(r.id)) return;
+        if (node === this.localNode) {
+          await git.cleanup(j.workspace!, pr.number);
+          this.store.set(`cleaned:${j.id}`, true);
+        } else {
+          j.prNumber = pr.number;
+          await this.dispatchJob(r, j, "cleanup", (assigned, id) =>
+            this.nodeTransport!.dispatch(assigned, id, {
+              ...this.nodeRepository(r),
+              kind: "cleanup",
+              issueIdentifier: j.identifier,
+              prNumber: pr.number,
+            }),
+          );
+          this.saveAgentResult(j, () =>
+            this.store.set(`cleaned:${j.id}`, true),
+          );
+        }
         this.log("cleaned", { issue: j.identifier });
       } catch (error) {
         if (error instanceof SharedAuthError) throw error;
+        if (
+          error instanceof NodeCommandError ||
+          error instanceof NodeInterruptedError ||
+          error instanceof NodeAuthError
+        )
+          this.saveAgentResult(j);
         const text = String(error);
-        if (this.store.get(`cleanup_error:${j.id}`) !== text) {
+        if (
+          !(
+            error instanceof NodeUnavailableError ||
+            error instanceof NodeInterruptedError ||
+            error instanceof NodeAuthError
+          ) &&
+          this.store.get(`cleanup_error:${j.id}`) !== text
+        ) {
           this.sync({
             issueId: j.issueId,
             comment: `Merged work was preserved because cleanup could not finish: ${text}. The machine will retry.`,
@@ -1622,8 +2339,11 @@ You are the Merge planning agent for group ${group.id}, separate from the progra
       return;
     if (
       c.maintenance.idle_only &&
-      (this.count("execution", r.id) >= r.concurrency.execution_tickets ||
-        this.count("review", r.id) + this.count("merge", r.id) > 0)
+      (this.countDispatched("execution", r.id) >=
+        r.concurrency.execution_tickets ||
+        this.countDispatched("review", r.id) +
+          this.countDispatched("merge", r.id) >
+          0)
     )
       return;
     if (
