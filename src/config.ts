@@ -105,6 +105,8 @@ const schema = z.object({
         project: z.string(),
         worktree_root: z.string().optional(),
         required_workflows: z.array(z.string()).default([]),
+        target_ci_init_delay_seconds: positive.optional(),
+        pr_ci_init_delay_seconds: positive.optional(),
         auto_merge: z.boolean().default(true),
         concurrency: concurrency.prefault({}),
         states: z
@@ -158,7 +160,10 @@ export function loadConfig(file: string): Config {
     nodeIds.add(node.slug);
     keys.add(node.key);
   }
-  const targets = new Map<string, { mergeNode: string; workflows: string }>();
+  const targets = new Map<
+    string,
+    { mergeNode: string; workflows: string; targetDelay?: number }
+  >();
   for (const r of c.repositories) {
     for (const node of Object.values(r.nodes ?? {})) {
       if (!nodeIds.has(node))
@@ -176,7 +181,15 @@ export function loadConfig(file: string): Config {
       throw new Error(
         `Projects sharing ${target} must use the same required workflows`,
       );
-    targets.set(target, { mergeNode, workflows });
+    if (previous && previous.targetDelay !== r.target_ci_init_delay_seconds)
+      throw new Error(
+        `Projects sharing ${target} must use the same target_ci_init_delay_seconds`,
+      );
+    targets.set(target, {
+      mergeNode,
+      workflows,
+      targetDelay: r.target_ci_init_delay_seconds,
+    });
     if (ids.has(r.id) || projects.has(`${r.team}/${r.project}`))
       throw new Error(
         "Repository IDs and team/project mappings must be unique",

@@ -66,9 +66,12 @@ repositories:
       execution_tickets: 3
       reviews: 1
       maintenance_scans: 1
-    # Names or workflow file paths. Empty means all observed workflows for current SHA;
-    # no CI evidence is unknown, never silently healthy.
+    # Names or workflow file paths. Empty means all observed workflows for the target SHA.
     required_workflows: [ci.yml]
+    # Target CI discovery grace (default 900s for missing runs). An explicit delay also holds green results.
+    # target_ci_init_delay_seconds: 120
+    # For PRs that may intentionally have zero checks, allow an empty list after discovery.
+    # pr_ci_init_delay_seconds: 120
     states:
       todo: Todo
       in_progress: In Progress

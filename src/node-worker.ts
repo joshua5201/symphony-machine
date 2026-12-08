@@ -271,15 +271,22 @@ export class NodeWorker {
       throw new Error(
         `Repository ${command.repoId} has no checkout on node ${this.options.nodeId}`,
       );
-    const git = new GitHub({
-      id: command.repoId,
-      github: command.github,
-      branch: command.branch,
-      path: local.path,
-      worktreeRoot:
-        local.worktreeRoot ?? resolve(local.path, ".symphony/worktrees"),
-      remote: local.remote ?? "origin",
-    });
+    const git = new GitHub(
+      {
+        id: command.repoId,
+        github: command.github,
+        branch: command.branch,
+        path: local.path,
+        worktreeRoot:
+          local.worktreeRoot ?? resolve(local.path, ".symphony/worktrees"),
+        remote: local.remote ?? "origin",
+      },
+      undefined,
+      command.kind === "merge" && command.ciInitialized
+        ? (pr) =>
+            pr.number === command.prNumber && pr.head === command.expectedHead
+        : undefined,
+    );
     if (command.kind === "merge") {
       await git.merge(command.prNumber, command.expectedHead);
       return null;

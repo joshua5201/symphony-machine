@@ -83,6 +83,7 @@ const nodeCommand = z.discriminatedUnion("kind", [
   z.object({
     ...repo,
     kind: z.literal("merge"),
+    ciInitialized: z.boolean().optional(),
     prNumber,
     expectedHead: z.string().regex(/^[a-fA-F0-9]{40}$/),
   }),

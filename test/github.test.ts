@@ -559,13 +559,129 @@ test("master health requires configured workflows on the exact remote target SHA
     { ...f.config, requiredWorkflows: ["CI", "release.yml"] },
     f.runner,
   );
-  assert.equal((await github.masterHealth()).status, "unknown");
+  const missing = await github.masterHealth();
+  assert.equal(missing.status, "unknown");
+  assert.deepEqual(missing.missingRuns, ["release.yml"]);
   mode = "passing";
   const health = await github.masterHealth();
   assert.equal(health.status, "success");
   assert.equal(health.sha, await git(f.seed, "rev-parse", "HEAD"));
   mode = "pending";
   assert.equal((await github.masterHealth()).status, "pending");
+});
+
+test("an explicit target CI skip excuses only missing runs", async () => {
+  const sha = "target-sha";
+  let status = "completed";
+  let conclusion = "success";
+  let queryFailed = false;
+  let commitMessage = "Update release metadata";
+  let commitReads = 0;
+  const github = new GitHub(
+    {
+      id: "app",
+      path: tmpdir(),
+      github: "demo/app",
+      branch: "main",
+      remote: "origin",
+      worktreeRoot: join(tmpdir(), "unused-worktrees"),
+      requiredWorkflows: ["ci.yml", "optional.yml"],
+    },
+    async (file, args) => {
+      assert.equal(file, "gh");
+      if (args[0] === "api") {
+        assert.deepEqual(args, [
+          "api",
+          `repos/demo/app/commits/${sha}`,
+          "--jq",
+          ".commit.message",
+        ]);
+        commitReads++;
+        return okay(commitMessage);
+      }
+      assert.deepEqual(args.slice(0, 6), [
+        "run",
+        "list",
+        "--branch",
+        "main",
+        "--commit",
+        sha,
+      ]);
+      if (args.includes("optional.yml")) {
+        if (queryFailed)
+          return { code: 1, stdout: "", stderr: "API unavailable" };
+        return okay("[]");
+      }
+      return okay(JSON.stringify([{ headSha: sha, status, conclusion }]));
+    },
+  );
+  const health = () => github.masterHealth({ sha, checkSkip: true });
+  assert.deepEqual(await health(), {
+    sha,
+    status: "unknown",
+    missingRuns: ["optional.yml"],
+  });
+  commitMessage = "Update release metadata [skip ci]";
+  assert.deepEqual(await health(), { sha, status: "success" });
+  assert.equal(commitReads, 2);
+  conclusion = "failure";
+  assert.deepEqual(await health(), { sha, status: "failure" });
+  conclusion = "";
+  status = "in_progress";
+  assert.deepEqual(await health(), { sha, status: "pending" });
+  status = "completed";
+  assert.deepEqual(await health(), { sha, status: "unknown" });
+  queryFailed = true;
+  await assert.rejects(health, /API unavailable/);
+  assert.equal(commitReads, 2);
+});
+
+test("target health with no runs requires an explicit GitHub skip instruction", async () => {
+  const sha = "target-sha";
+  let commitMessage = "";
+  const github = new GitHub(
+    {
+      id: "app",
+      path: tmpdir(),
+      github: "demo/app",
+      branch: "main",
+      remote: "origin",
+      worktreeRoot: join(tmpdir(), "unused-worktrees"),
+    },
+    async (_file, args) => {
+      if (args[0] === "api") return okay(commitMessage);
+      return okay("[]");
+    },
+  );
+  assert.deepEqual(await github.masterHealth({ sha }), {
+    sha,
+    status: "unknown",
+    missingRuns: [],
+  });
+  const health = () => github.masterHealth({ sha, checkSkip: true });
+  for (const message of [
+    "Release [ci skip]",
+    "Release [no ci]",
+    "Release [skip actions]",
+    "Release [actions skip]",
+    "Release\n\n\nskip-checks:true",
+    "Release\n\n\nSigned-off-by: Author\nskip-checks: true",
+  ]) {
+    commitMessage = message;
+    assert.deepEqual(await health(), { sha, status: "success" }, message);
+  }
+  for (const message of [
+    "Release\n\nskip-checks: true",
+    "Release\n\n\nskip-checks: false",
+    "Release\n\n\nskip-checks: true\nSigned-off-by: Author",
+  ]) {
+    commitMessage = message;
+    assert.deepEqual(
+      await health(),
+      { sha, status: "unknown", missingRuns: [] },
+      message,
+    );
+  }
 });
 
 const androidWorkflows = [

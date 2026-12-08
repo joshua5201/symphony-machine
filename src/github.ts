@@ -14,8 +14,16 @@ export interface RepositoryConfig {
   branch: string;
   remote: string;
   worktreeRoot: string;
-  /** Workflow names or file paths. Missing runs never count as success. */
+  /** Workflow names or file paths. */
   requiredWorkflows?: string[];
+}
+
+export interface TargetHealth {
+  sha: string;
+  status: CheckStatus;
+  url?: string;
+  /** Configured workflows with no run, or [] when no workflows are configured and no run exists. */
+  missingRuns?: string[];
 }
 
 export interface PrInfo {
@@ -27,9 +35,18 @@ export interface PrInfo {
   state: "OPEN" | "CLOSED" | "MERGED";
   draft: boolean;
   mergeable: string;
-  checks: CheckStatus;
+  checks: CheckStatus | "none";
   reviewDecision: string;
   updatedAt: string;
+}
+
+export type PrCiInitialized = (
+  pr: Pick<PrInfo, "number" | "head">,
+  requestedAt: number,
+) => boolean;
+
+export function prChecksReady(pr: PrInfo): boolean {
+  return pr.checks === "success" || pr.checks === "none";
 }
 
 export interface PrComment {
@@ -220,6 +237,15 @@ function aggregate(statuses: CheckStatus[]): CheckStatus {
   return "success";
 }
 
+function skipsPushChecks(message: string): boolean {
+  if (/\[(?:skip ci|ci skip|no ci|skip actions|actions skip)\]/.test(message))
+    return true;
+  // GitHub requires two empty lines before the trailer block and skip-checks last.
+  return /\n\n\n(?:[A-Za-z0-9-]+[ \t]*:[^\n]*\n(?:[ \t][^\n]*\n)*)*skip-checks: ?true$/.test(
+    message.replaceAll("\r\n", "\n"),
+  );
+}
+
 function checkStatus(check: {
   status?: string;
   conclusion?: string;
@@ -255,22 +281,6 @@ function checkStatus(check: {
   return "unknown";
 }
 
-function toPr(raw: RawPr): PrInfo {
-  return {
-    number: raw.number,
-    url: raw.url,
-    head: raw.headRefOid,
-    base: raw.baseRefName,
-    branch: raw.headRefName,
-    state: raw.state,
-    draft: raw.isDraft,
-    mergeable: raw.mergeable,
-    checks: aggregate((raw.statusCheckRollup ?? []).map(checkStatus)),
-    reviewDecision: raw.reviewDecision ?? "",
-    updatedAt: raw.updatedAt,
-  };
-}
-
 function toComment(raw: RawComment): PrComment {
   return {
     id: raw.id,
@@ -286,7 +296,11 @@ export class GitHub {
   readonly repo: RepositoryConfig;
   private readonly runner: CommandRunner;
 
-  constructor(repo: RepositoryConfig, runner: CommandRunner = runCommand) {
+  constructor(
+    repo: RepositoryConfig,
+    runner: CommandRunner = runCommand,
+    private readonly prCiInitialized?: PrCiInitialized,
+  ) {
     this.repo = {
       ...repo,
       path: canonicalPath(repo.path),
@@ -297,6 +311,40 @@ export class GitHub {
       throw new Error("Invalid Git remote name");
     if (!repo.branch || repo.branch.startsWith("-"))
       throw new Error("Invalid target branch");
+  }
+
+  private toPr(raw: RawPr, requestedAt: number): PrInfo {
+    const rollup = raw.statusCheckRollup;
+    let checks: PrInfo["checks"] = Array.isArray(rollup)
+      ? aggregate(rollup.map(checkStatus))
+      : "unknown";
+    if (
+      this.prCiInitialized &&
+      raw.state === "OPEN" &&
+      raw.baseRefName === this.repo.branch &&
+      raw.headRefOid
+    ) {
+      const initialized = this.prCiInitialized(
+        { number: raw.number, head: raw.headRefOid },
+        requestedAt,
+      );
+      if (!initialized && checks === "success") checks = "pending";
+      if (initialized && Array.isArray(rollup) && rollup.length === 0)
+        checks = "none";
+    }
+    return {
+      number: raw.number,
+      url: raw.url,
+      head: raw.headRefOid,
+      base: raw.baseRefName,
+      branch: raw.headRefName,
+      state: raw.state,
+      draft: raw.isDraft,
+      mergeable: raw.mergeable,
+      checks,
+      reviewDecision: raw.reviewDecision ?? "",
+      updatedAt: raw.updatedAt,
+    };
   }
 
   private async command(
@@ -325,6 +373,18 @@ export class GitHub {
       path,
     );
     return { head, clean: changes.length === 0 };
+  }
+
+  private ghApi(endpoint: string, args: string[]): Promise<string> {
+    const repository = this.repo.github
+      .split("/")
+      .map(encodeURIComponent)
+      .join("/");
+    return this.command("gh", [
+      "api",
+      `repos/${repository}/${endpoint}`,
+      ...args,
+    ]);
   }
 
   async targetCommit(): Promise<string> {
@@ -478,10 +538,12 @@ export class GitHub {
   async pr(number: number): Promise<PrInfo> {
     if (!Number.isSafeInteger(number) || number < 1)
       throw new Error("Invalid pull request number");
-    return toPr(
+    const requestedAt = Date.now();
+    return this.toPr(
       JSON.parse(
         await this.gh(["pr", "view", String(number), "--json", prFields]),
       ) as RawPr,
+      requestedAt,
     );
   }
 
@@ -489,21 +551,12 @@ export class GitHub {
   async reviewContext(number: number): Promise<PrReviewContext> {
     if (!Number.isSafeInteger(number) || number < 1)
       throw new Error("Invalid pull request number");
-    const repository = this.repo.github
-      .split("/")
-      .map(encodeURIComponent)
-      .join("/");
     const list = async <T extends { id: number }>(
       endpoint: string,
     ): Promise<T[]> => {
       // gh api does not accept --repo. --slurp preserves all paginated arrays.
       const pages = JSON.parse(
-        await this.command("gh", [
-          "api",
-          `repos/${repository}/${endpoint}?per_page=100`,
-          "--paginate",
-          "--slurp",
-        ]),
+        await this.ghApi(`${endpoint}?per_page=100`, ["--paginate", "--slurp"]),
       ) as T[][];
       return pages.flat().sort((a, b) => a.id - b.id);
     };
@@ -544,6 +597,7 @@ export class GitHub {
   }
 
   async findPr(branch: string): Promise<PrInfo | null> {
+    const requestedAt = Date.now();
     const prs = JSON.parse(
       await this.gh([
         "pr",
@@ -564,7 +618,7 @@ export class GitHub {
       (pr) => pr.headRefName === branch && pr.baseRefName === this.repo.branch,
     );
     const pr = matches.find((pr) => pr.state === "OPEN") ?? matches[0];
-    return pr ? toPr(pr) : null;
+    return pr ? this.toPr(pr, requestedAt) : null;
   }
 
   async validateWorkflows(): Promise<void> {
@@ -610,15 +664,13 @@ export class GitHub {
     }
   }
 
-  async masterHealth(): Promise<{
-    sha: string;
-    status: CheckStatus;
-    url?: string;
-  }> {
-    const sha = await this.targetCommit();
+  async masterHealth(
+    options: { sha?: string; checkSkip?: boolean } = {},
+  ): Promise<TargetHealth> {
+    const sha = options.sha ?? (await this.targetCommit());
     const workflows = this.repo.requiredWorkflows;
     let runs: WorkflowRun[];
-    let missing = false;
+    const missingRuns: string[] = [];
     const args = [
       "run",
       "list",
@@ -637,7 +689,7 @@ export class GitHub {
         ) as WorkflowRun[];
         const run = found.find((run) => run.headSha === sha);
         if (run) runs.push(run);
-        else missing = true;
+        else missingRuns.push(workflow);
       }
     } else {
       const found = JSON.parse(
@@ -652,11 +704,21 @@ export class GitHub {
     const states = runs.map((run) =>
       checkStatus({ status: run.status, conclusion: run.conclusion }),
     );
-    if (missing) states.push("unknown");
     const status = aggregate(states);
     const url =
       runs.find((_, index) => states[index] === status)?.url ?? runs[0]?.url;
-    return { sha, status, ...(url ? { url } : {}) };
+    const health = { sha, status, ...(url ? { url } : {}) };
+    if (!runs.length || (status === "success" && missingRuns.length)) {
+      if (options.checkSkip) {
+        const message = await this.ghApi(`commits/${encodeURIComponent(sha)}`, [
+          "--jq",
+          ".commit.message",
+        ]);
+        if (skipsPushChecks(message)) return { ...health, status: "success" };
+      }
+      return { ...health, status: "unknown", missingRuns };
+    }
+    return health;
   }
 
   private assertTarget(pr: PrInfo): void {
@@ -673,7 +735,7 @@ export class GitHub {
       throw new Error("PR head changed before merge");
     if (pr.state !== "OPEN" || pr.draft || pr.mergeable !== "MERGEABLE")
       throw new Error("PR is not ready to merge");
-    if (pr.checks !== "success") throw new Error(`PR checks are ${pr.checks}`);
+    if (!prChecksReady(pr)) throw new Error(`PR checks are ${pr.checks}`);
     if (["REVIEW_REQUIRED", "CHANGES_REQUESTED"].includes(pr.reviewDecision))
       throw new Error(`PR review decision is ${pr.reviewDecision}`);
     const required = await this.runner(
@@ -692,10 +754,15 @@ export class GitHub {
     );
     if (required.code !== 0) {
       checkAuthentication("gh", required);
+      const diagnostic = required.stderr.trim();
+      // gh reports zero contexts before applying its required-check filter.
+      const empty =
+        pr.checks === "none" &&
+        required.code === 1 &&
+        diagnostic === `no checks reported on the '${pr.branch}' branch`;
       if (
-        !/^no required checks reported on the '.+' branch\s*$/.test(
-          required.stderr.trim(),
-        )
+        !empty &&
+        !/^no required checks reported on the '.+' branch$/.test(diagnostic)
       ) {
         throw new Error(
           `Cannot verify required checks: ${(required.stderr || required.stdout).trim()}`,

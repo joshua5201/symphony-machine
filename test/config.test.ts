@@ -100,12 +100,19 @@ test("project routes use configured node identities and one policy for a shared 
     github: "example/tracker",
     branch: "main",
     team: "Demo",
+    target_ci_init_delay_seconds: 60,
   };
-  const android = { ...common, id: "android", project: "Android" };
+  const android = {
+    ...common,
+    id: "android",
+    project: "Android",
+    pr_ci_init_delay_seconds: 30,
+  };
   const ios = {
     ...common,
     id: "ios",
     project: "iOS",
+    pr_ci_init_delay_seconds: 90,
     nodes: { lead: "mac", merge: "linux" },
   };
   const write = (second: typeof ios) =>
@@ -119,4 +126,34 @@ test("project routes use configured node identities and one policy for a shared 
   assert.throws(() => loadConfig(file), /Unknown node missing/);
   await write({ ...ios, nodes: { ...ios.nodes, merge: "mac" } });
   assert.throws(() => loadConfig(file), /same merge node/);
+  await write({ ...ios, target_ci_init_delay_seconds: 90 });
+  assert.throws(
+    () => loadConfig(file),
+    /target CI|target_ci_init_delay_seconds/,
+  );
+});
+
+test("CI initialization delays are opt-in positive numbers of seconds", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "symphony-config-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const configPath = join(directory, "config.yaml");
+  const repository = `repositories:\n  - id: app\n    path: .\n    github: demo/app\n    team: Demo\n    project: App\n`;
+  await writeFile(configPath, repository);
+  const defaults = loadConfig(configPath).repositories[0];
+  assert.equal(defaults.target_ci_init_delay_seconds, undefined);
+  assert.equal(defaults.pr_ci_init_delay_seconds, undefined);
+  await writeFile(
+    configPath,
+    `${repository}    target_ci_init_delay_seconds: 60\n    pr_ci_init_delay_seconds: 30\n`,
+  );
+  const configured = loadConfig(configPath).repositories[0];
+  assert.equal(configured.target_ci_init_delay_seconds, 60);
+  assert.equal(configured.pr_ci_init_delay_seconds, 30);
+  for (const field of [
+    "target_ci_init_delay_seconds",
+    "pr_ci_init_delay_seconds",
+  ]) {
+    await writeFile(configPath, `${repository}    ${field}: 0\n`);
+    assert.throws(() => loadConfig(configPath), new RegExp(field));
+  }
 });

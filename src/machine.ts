@@ -2,7 +2,13 @@ import { randomUUID } from "node:crypto";
 import retry from "retry";
 import type { Config, Repo } from "./config.js";
 import { gitConfig, routing } from "./config.js";
-import { GitHub, type PrInfo } from "./github.js";
+import {
+  GitHub,
+  prChecksReady,
+  type PrCiInitialized,
+  type PrInfo,
+  type TargetHealth,
+} from "./github.js";
 import { CodexRunner, type RunInput, type RunResult } from "./codex.js";
 import type { LinearClient, LinearIssue } from "./linear.js";
 import { Store, type AuthHold, type Job } from "./store.js";
@@ -25,10 +31,9 @@ import {
   reviewPrompt,
 } from "./prompts.js";
 
-type Health = {
+type CiObservation = {
   sha: string;
-  status: "pending" | "success" | "failure" | "unknown";
-  url?: string;
+  firstSeenAt: number;
 };
 type MergeCandidate = {
   repoId?: string;
@@ -123,12 +128,27 @@ export class Machine {
     private linear: LinearClient,
     private runner: CodexRunner,
     private log: Log,
-    private githubFactory = (r: Repo) => new GitHub(gitConfig(r)),
+    private githubFactory = (r: Repo, prCiInitialized?: PrCiInitialized) =>
+      new GitHub(gitConfig(r), undefined, prCiInitialized),
     private nodeTransport?: Pick<
       NodeTransport,
       "status" | "dispatch" | "acknowledge" | "cancel" | "hasCommand"
     >,
   ) {}
+  private github(r: Repo) {
+    const delay = r.pr_ci_init_delay_seconds;
+    if (delay === undefined) return this.githubFactory(r);
+    return this.githubFactory(r, (pr, requestedAt) => {
+      const key = `pr_ci_observation:${r.id}:${pr.number}`;
+      const observation = this.store.get<CiObservation>(key);
+      if (observation?.sha !== pr.head) {
+        this.store.set(key, { sha: pr.head, firstSeenAt: Date.now() });
+        return false;
+      }
+      // A read started before the deadline cannot clear the gate.
+      return requestedAt >= observation.firstSeenAt + delay * 1000;
+    });
+  }
   private get localNode() {
     return this.config.master?.slug ?? "local";
   }
@@ -260,13 +280,16 @@ export class Machine {
     id: string,
     prNumber: number,
     expectedHead: string,
+    ciInitialized: boolean,
   ) {
     const node = this.assignedNode(r, "merge");
     if (node === this.localNode)
-      return this.githubFactory(r).merge(prNumber, expectedHead);
+      return this.github(r).merge(prNumber, expectedHead);
     if (!this.nodeTransport)
       throw new NodeUnavailableError(`Node ${node} is unavailable`);
-    return this.dispatchMerge(node, r, id, prNumber, expectedHead);
+    return this.dispatchMerge(node, r, id, prNumber, expectedHead, {
+      ciInitialized,
+    });
   }
   private async recoverMergeOnNode(
     r: Repo,
@@ -276,7 +299,9 @@ export class Machine {
     node = this.assignedNode(r, "merge"),
   ) {
     if (!this.nodeTransport?.hasCommand(node, id)) return false;
-    await this.dispatchMerge(node, r, id, prNumber, expectedHead, true);
+    await this.dispatchMerge(node, r, id, prNumber, expectedHead, {
+      existingOnly: true,
+    });
     return true;
   }
   private async dispatchMerge(
@@ -285,7 +310,7 @@ export class Machine {
     id: string,
     prNumber: number,
     expectedHead: string,
-    existingOnly = false,
+    options: { ciInitialized?: boolean; existingOnly?: boolean },
   ) {
     try {
       await this.nodeTransport!.dispatch(
@@ -296,8 +321,9 @@ export class Machine {
           kind: "merge",
           prNumber,
           expectedHead,
+          ...(options.ciInitialized ? { ciInitialized: true } : {}),
         },
-        { existingOnly },
+        { existingOnly: options.existingOnly },
       );
     } catch (error) {
       if (error instanceof SharedAuthError)
@@ -661,6 +687,7 @@ export class Machine {
         if (previous) {
           for (const prefix of [
             "health",
+            "target_ci_observation",
             "merge_next",
             "merge_group",
             "merge_repair_group",
@@ -748,7 +775,7 @@ export class Machine {
           await this.runner.reloadAuthentication();
           break;
         case "GitHub":
-          await this.githubFactory(repo!).masterHealth();
+          await this.github(repo!).masterHealth();
           break;
       }
       this.store.set(`auth:${scope}`, null);
@@ -1131,7 +1158,7 @@ export class Machine {
             (x) => x.id === linked.repo,
           );
           if (!target || full.state !== target.states.done) return false;
-          const pr = await this.githubFactory(target).pr(linked.prNumber!);
+          const pr = await this.github(target).pr(linked.prNumber!);
           if (pr.state !== "MERGED" || pr.base !== target.branch) return false;
           continue;
         }
@@ -1160,7 +1187,7 @@ export class Machine {
                 ? matches[0]
                 : undefined));
         if (!target || full.state !== target.states.done) return false;
-        const pr = await this.githubFactory(target).pr(Number(match[2]));
+        const pr = await this.github(target).pr(Number(match[2]));
         if (pr.state !== "MERGED" || pr.base !== target.branch) return false;
       }
     }
@@ -1235,7 +1262,7 @@ export class Machine {
             c,
             this.hasNodeOperation(j, "run") ? [] : issue.labels,
           );
-          const git = this.githubFactory(r);
+          const git = this.github(r);
           if (!j.workspace) {
             signal.throwIfAborted();
             if (this.jobNode(r, "execution", j) === this.localNode) {
@@ -1390,7 +1417,7 @@ export class Machine {
           });
         continue;
       }
-      const git = this.githubFactory(r);
+      const git = this.github(r);
       const j = old ?? this.create(r, issue, "review");
       if (!pending) {
         if (old?.transientRetryAt && now < old.transientRetryAt) continue;
@@ -1427,7 +1454,7 @@ export class Machine {
             continue;
           }
         }
-        if (pr.checks !== "success") {
+        if (!prChecksReady(pr)) {
           if (pr.checks === "failure")
             this.sync({
               issueId: issue.id,
@@ -1484,7 +1511,7 @@ export class Machine {
             current.state !== "OPEN" ||
             current.base !== r.branch ||
             current.draft ||
-            current.checks !== "success" ||
+            !prChecksReady(current) ||
             current.head !== head ||
             latestIssue.description !== description ||
             latestIssue.title !== title ||
@@ -1539,11 +1566,35 @@ export class Machine {
       );
     }
   }
+  private async refreshTargetHealth(r: Repo, git = this.github(r)) {
+    const scope = targetStateId(this.config, r, this.store);
+    const sha = await git.targetCommit();
+    const now = Date.now();
+    const key = `target_ci_observation:${scope}`;
+    let observation = this.store.get<CiObservation>(key);
+    if (observation?.sha !== sha) {
+      observation = { sha, firstSeenAt: now };
+      this.store.set(key, observation);
+    }
+    const delay = r.target_ci_init_delay_seconds ?? 900;
+    const initialized = now >= observation.firstSeenAt + delay * 1000;
+    const health = await git.masterHealth({ sha, checkSkip: initialized });
+    if (!initialized) {
+      // Only a successful query started after the grace period can establish missing CI.
+      delete health.missingRuns;
+      if (
+        r.target_ci_init_delay_seconds !== undefined &&
+        health.status === "success"
+      )
+        health.status = "pending";
+    }
+    this.store.set(`health:${scope}`, health);
+    return health;
+  }
   private async health(r: Repo) {
     const scope = targetStateId(this.config, r, this.store);
     const projects = targetProjects(this.config, r);
-    const h = await this.githubFactory(r).masterHealth();
-    this.store.set(`health:${scope}`, h);
+    const h = await this.refreshTargetHealth(r);
     if (h.status !== "failure") return;
     const key = `incident:${scope}:${h.sha}`;
     const previous = this.store.get<string | Repair>(key);
@@ -1596,7 +1647,7 @@ export class Machine {
       issue: identifier ?? repair.issueId,
     });
   }
-  private currentRepair(r: Repo, health: Health): Repair | undefined {
+  private currentRepair(r: Repo, health: TargetHealth): Repair | undefined {
     const scope = targetStateId(this.config, r, this.store);
     const repair = this.store.get<Repair | string>(`repair:${scope}`);
     if (typeof repair === "string")
@@ -1611,7 +1662,7 @@ export class Machine {
     );
     if (!eligible.length) return;
     const scope = targetStateId(this.config, r, this.store);
-    const health = this.store.get<Health>(`health:${scope}`);
+    const health = this.store.get<TargetHealth>(`health:${scope}`);
     if (!health) return;
     const interval = this.config.merge.group_interval_minutes * 60000;
     const next = this.store.get<number>(`merge_next:${scope}`) ?? now;
@@ -1640,13 +1691,37 @@ export class Machine {
       );
       return;
     }
-    if (group && group.order === undefined) {
-      const { jobId } = group;
+    for (const [groupKey, planned] of [
+      [key, group],
+      [repairKey, repairGroup],
+    ] as const) {
+      if (!planned || planned.order !== undefined) continue;
+      const { jobId } = planned;
       const planner = this.store.jobs().find((job) => job.id === jobId)!;
       if (this.hasNodeOperation(planner, "run")) {
-        await this.processMergeGroup(r, key, group, now);
+        await this.processMergeGroup(r, groupKey, planned, now);
         return;
       }
+    }
+
+    if (health.missingRuns !== undefined) {
+      const candidates = await this.readyMergeCandidates(eligible);
+      if (candidates.length) {
+        // Recheck the current target before reporting cached poll evidence to Linear.
+        const latest = await this.refreshTargetHealth(r);
+        if (latest.sha === health.sha && latest.missingRuns !== undefined)
+          for (const candidate of candidates) {
+            const project = eligible.find((p) => p.id === candidate.repoId)!;
+            if (!this.dispatchStopped(project.id))
+              await this.blockMissingTargetCi(
+                project,
+                candidate.issueId,
+                latest.sha,
+                latest.missingRuns,
+              );
+          }
+      }
+      return;
     }
 
     if (health.status === "failure" && !repairGroup) {
@@ -1678,15 +1753,7 @@ export class Machine {
       return;
     }
     if (!scheduled) return;
-    const candidates: MergeCandidate[] = [];
-    for (const project of eligible) {
-      const ready = await this.linear.listIssues({
-        team: project.team,
-        project: project.project,
-        state: project.states.ready_to_merge,
-      });
-      candidates.push(...(await this.mergeCandidates(project, ready)));
-    }
+    const candidates = await this.readyMergeCandidates(eligible);
     if (!candidates.length) return;
     const repairId = this.currentRepair(r, health)?.issueId;
     candidates.sort(
@@ -1696,6 +1763,60 @@ export class Machine {
     );
     group = this.createMergeGroup(eligible[0], key, candidates);
     await this.processMergeGroup(r, key, group, now);
+  }
+  private async readyMergeCandidates(projects: Repo[]) {
+    const candidates: MergeCandidate[] = [];
+    for (const project of projects) {
+      if (this.dispatchStopped(project.id)) continue;
+      const ready = await this.linear.listIssues({
+        team: project.team,
+        project: project.project,
+        state: project.states.ready_to_merge,
+      });
+      candidates.push(...(await this.mergeCandidates(project, ready)));
+    }
+    return candidates;
+  }
+  private async blockMissingTargetCi(
+    r: Repo,
+    id: string,
+    sha: string,
+    missing: string[],
+  ) {
+    const reason = "原因代碼：`TARGET_CI_MISSING`";
+    const commit = `目標 commit：\`${sha}\``;
+    let alreadyReported = false;
+    const issue = await this.linear.getIssue(id, (body) => {
+      if (body.includes(reason) && body.includes(commit))
+        alreadyReported = true;
+    });
+    if (issue.state !== r.states.ready_to_merge || this.skipIssue(issue, true))
+      return;
+    if (!alreadyReported) {
+      const result = missing.length
+        ? `缺少 workflow：${missing.join(", ")}`
+        : "0 runs";
+      await this.linear.comment(
+        id,
+        [
+          "**Symphony 自動合併已阻塞**",
+          "",
+          reason,
+          `目標分支：\`${r.branch}\``,
+          commit,
+          `GitHub 查詢結果：\`${result}\``,
+          "Commit skip 指令：`無`",
+          "",
+          `CI 啟動寬限期已過。Runner 已成功查詢 GitHub，仍缺少目標分支的 CI 紀錄。請確認該 commit 的 CI 觸發設定；解除阻塞後，將本票移回 \`${r.states.ready_to_merge}\`。`,
+        ].join("\n"),
+      );
+    }
+    await this.linear.updateIssue(id, { state: r.states.blocked });
+    this.log("merge_blocked_missing_target_ci", {
+      repo: r.id,
+      issue: issue.identifier,
+      sha,
+    });
   }
   private createMergeGroup(r: Repo, key: string, candidates: MergeCandidate[]) {
     const job = this.create(
@@ -1747,7 +1868,7 @@ export class Machine {
         .find(Boolean);
       const number = execution?.prNumber ?? linked;
       if (!number) continue;
-      const pr = await this.githubFactory(r).pr(number);
+      const pr = await this.github(r).pr(number);
       if (pr.base !== r.branch) continue;
       if (pr.state === "MERGED") {
         await this.merged(r, issue, pr);
@@ -1764,7 +1885,7 @@ export class Machine {
         );
         continue;
       }
-      if (pr.mergeable !== "MERGEABLE" || pr.checks !== "success") continue;
+      if (pr.mergeable !== "MERGEABLE" || !prChecksReady(pr)) continue;
       if (!(await this.dependenciesReady(issue, r))) continue;
       candidates.push({
         repoId: r.id,
@@ -1781,15 +1902,14 @@ export class Machine {
     const key = `merge_observation:${scope}`;
     const observation = this.store.get<MergeObservation | null>(key);
     if (!observation) return true;
-    let health = this.store.get<Health>(`health:${scope}`)!;
+    let health = this.store.get<TargetHealth>(`health:${scope}`)!;
     // Recheck live facts when the observation window expires, including the last PR.
     if (
       observation.healthySince !== undefined &&
       now >=
         observation.healthySince + this.config.merge.cooldown_minutes * 60000
     ) {
-      health = await this.githubFactory(r).masterHealth();
-      this.store.set(`health:${scope}`, health);
+      health = await this.refreshTargetHealth(r);
     }
     if (
       health.status !== "success" ||
@@ -1909,7 +2029,7 @@ You are the Merge planning agent for group ${group.id}, separate from the progra
       finish();
       return;
     }
-    const health = this.store.get<Health>(`health:${scope}`)!;
+    const health = this.store.get<TargetHealth>(`health:${scope}`)!;
     const repairId = this.currentRepair(r, health)?.issueId;
     const repair =
       health.status === "failure" && group.order.includes(repairId ?? "");
@@ -1940,7 +2060,7 @@ You are the Merge planning agent for group ${group.id}, separate from the progra
       )
         return;
       const issue = await this.linear.getIssue(id);
-      const git = this.githubFactory(project);
+      const git = this.github(project);
       let pr = await git.pr(d.pr);
       if (group.attempt && pr.state !== "MERGED") {
         let recovered: boolean;
@@ -1976,7 +2096,7 @@ You are the Merge planning agent for group ${group.id}, separate from the progra
         continue;
       }
       if (pr.state === "MERGED") {
-        const latest = await git.masterHealth();
+        const latest = await this.refreshTargetHealth(project, git);
         await this.recordGroupMerge(
           project,
           scope,
@@ -2021,17 +2141,16 @@ You are the Merge planning agent for group ${group.id}, separate from the progra
         consume(id);
         continue;
       }
-      if (pr.mergeable !== "MERGEABLE" || pr.checks !== "success") return;
+      if (pr.mergeable !== "MERGEABLE" || !prChecksReady(pr)) return;
       if (!(await this.dependenciesReady(issue, project))) return;
       const isRepair = id === repairId;
-      const current = this.store.get<Health>(`health:${scope}`)!;
+      const current = this.store.get<TargetHealth>(`health:${scope}`)!;
       if (
         current.status !== "success" &&
         !(current.status === "failure" && isRepair)
       )
         return;
-      const latest = await git.masterHealth();
-      this.store.set(`health:${scope}`, latest);
+      const latest = await this.refreshTargetHealth(project, git);
       if (
         latest.status !== "success" &&
         !(latest.status === "failure" && isRepair)
@@ -2047,7 +2166,13 @@ You are the Merge planning agent for group ${group.id}, separate from the progra
       };
       this.store.set(key, group);
       try {
-        await this.mergeOnNode(project, group.attempt.id, d.pr, d.head);
+        await this.mergeOnNode(
+          project,
+          group.attempt.id,
+          d.pr,
+          d.head,
+          pr.checks === "none",
+        );
       } catch (error) {
         if (error instanceof NodeUnavailableError) return;
         this.clearFailedMergeAttempt(project, key, group, error);
@@ -2095,7 +2220,7 @@ You are the Merge planning agent for group ${group.id}, separate from the progra
     group: MergeGroup,
     issue: LinearIssue,
     pr: PrInfo,
-    health: Health,
+    health: TargetHealth,
   ) {
     const attempt = group.attempt;
     await this.merged(project, issue, pr);
@@ -2141,7 +2266,7 @@ You are the Merge planning agent for group ${group.id}, separate from the progra
       if (this.store.get(`cleaned:${j.id}`)) continue;
       const node = this.jobNode(r, "execution", j);
       if (!this.nodeReady(node)) continue;
-      const git = this.githubFactory(r);
+      const git = this.github(r);
       const pr = j.prNumber
         ? await git.pr(j.prNumber)
         : await git.findPr(j.workspace!.branch);
@@ -2259,7 +2384,7 @@ You are the Merge planning agent for group ${group.id}, separate from the progra
           (job) =>
             job.status === "done" && job.maintenance?.direction === direction,
         )?.maintenance?.to;
-        const to = await this.githubFactory(r).targetCommit();
+        const to = await this.github(r).targetCommit();
         j.maintenance = { direction, from, to };
         this.store.save(j);
       }
