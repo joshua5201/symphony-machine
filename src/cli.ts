@@ -19,6 +19,7 @@ import { LinearClient } from "./linear.js";
 import { CodexRunner } from "./codex.js";
 import { Machine } from "./machine.js";
 import { executionSkill } from "./prompts.js";
+import { startupErrorCodes } from "./startup-errors.js";
 import { startDashboard } from "./dashboard.js";
 
 import { targetStateId } from "./targets.js";
@@ -299,17 +300,29 @@ async function main() {
         : "Interrupting active agents and preserving worktrees.",
     );
   };
+  let stage:
+    | { step: string; started: number; context: Record<string, string> }
+    | undefined;
+  const begin = (step: string, context: Record<string, string> = {}) => {
+    stage = { step, started: performance.now(), context };
+    log("startup_step", { command, step, ...context });
+  };
   try {
+    begin("local_tools");
     for (const executable of ["git", "gh"])
       execFileSync(executable, ["--version"], { stdio: "ignore" });
     for (const r of config.repositories) {
+      begin("repository", { repo: r.id });
       execFileSync("git", ["-C", r.path, "rev-parse", "--show-toplevel"], {
         stdio: "ignore",
       });
       readFileSync(config.codex.workflow, "utf8");
       readFileSync(executionSkill.path, "utf8");
+      begin("github_workflows", { repo: r.id });
       await new GitHub(gitConfig(r)).validateWorkflows();
     }
+    const host = new URL(config.linear.url).hostname;
+    begin("linear_connect", { host });
     await linear.connect();
     // Validate real issue shapes before any background agent can be dispatched.
     for (const r of config.repositories) {
@@ -318,9 +331,11 @@ async function main() {
         r.states.review,
         r.states.ready_to_merge,
       ]) {
+        begin("linear_list_issues", { host, repo: r.id, state });
         await linear.listIssues({ team: r.team, project: r.project, state });
       }
     }
+    begin("codex_mcp_check", { server: config.codex.linear_mcp_server });
     await checkAgent(runner, config.codex.linear_mcp_server);
     if (command === "doctor") {
       console.log(
@@ -329,6 +344,7 @@ async function main() {
       return;
     }
     if (config.master?.nodes.length) {
+      begin("node_listener");
       const { host, port, nodes } = config.master;
       transport = new NodeTransport({
         path: resolve(config.data_dir, "state.sqlite"),
@@ -345,6 +361,7 @@ async function main() {
       await transport.start();
       log("node_listener_started", { host, port });
     }
+    begin("runner_recovery");
     machine = new Machine(
       config,
       store,
@@ -359,6 +376,7 @@ async function main() {
     process.on("SIGTERM", onSignal);
     if (config.dashboard.enabled) {
       const runningMachine = machine;
+      begin("dashboard_listen");
       dashboard = await startDashboard(
         config.dashboard,
         () => runningMachine.dashboard(),
@@ -367,6 +385,7 @@ async function main() {
       );
       log("dashboard_listening", { url: dashboard.url });
     }
+    stage = undefined;
     let mtime = statSync(file).mtimeMs;
     let reloadError = "";
     while (!stop) {
@@ -398,6 +417,17 @@ async function main() {
       if (!stop) await sleep(1000);
     }
     await machine.drain();
+  } catch (error) {
+    if (stage) {
+      log("startup_failed", {
+        command,
+        step: stage.step,
+        ...stage.context,
+        elapsedMs: Math.round(performance.now() - stage.started),
+        codes: startupErrorCodes(error),
+      });
+    }
+    throw error;
   } finally {
     process.removeListener("SIGINT", onSignal);
     process.removeListener("SIGTERM", onSignal);
