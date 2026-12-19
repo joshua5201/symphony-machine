@@ -200,6 +200,7 @@ function setup(
       cleanups.push({ workspace, number });
     },
   };
+  const agyPlans: unknown[] = [];
   function createMachine(currentConfig = config) {
     return new Machine(
       currentConfig,
@@ -226,6 +227,13 @@ function setup(
         );
       },
       nodeTransport,
+      {
+        async checkAuth() {},
+        async run(input) {
+          agyPlans.push(input);
+          return state.runner(input);
+        },
+      },
     );
   }
   let machine = createMachine();
@@ -332,6 +340,7 @@ function setup(
     cleanups,
     linearWrites,
     plans,
+    agyPlans,
     createdIssues,
     candidate,
     merge,
@@ -1298,4 +1307,23 @@ test("a disconnected merge resumes the original operation before admitting any l
     { node: "runner-a", id: dispatched, existingOnly: true },
   ]);
   assert.equal(f.prs.get(2)!.state, "OPEN");
+});
+
+test("the Antigravity merge planner only returns order and cannot bypass the coordinator's head check", async (t) => {
+  const f = setup(t);
+  f.repo.agents = {
+    merge: {
+      provider: "antigravity",
+      model: "gemini-4-hydrogen-low",
+      reasoning: "low",
+    },
+  };
+  const item = f.candidate();
+  await f.plan();
+  assert.equal(f.plans.length, 0);
+  assert.equal(f.agyPlans.length, 1);
+  assert.equal(f.merges.length, 0);
+  item.pr.head = "new-unreviewed-head";
+  await f.merge();
+  assert.equal(f.merges.length, 0);
 });

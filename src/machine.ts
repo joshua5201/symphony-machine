@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import retry from "retry";
 import type { Config, Repo } from "./config.js";
-import { gitConfig, routing } from "./config.js";
+import { gitConfig, stageRoute, legacyStageRoute } from "./config.js";
 import {
   GitHub,
   prChecksReady,
@@ -9,6 +9,7 @@ import {
   type PrInfo,
   type TargetHealth,
 } from "./github.js";
+import type { AntigravityRunner } from "./antigravity.js";
 import { CodexRunner, type RunInput, type RunResult } from "./codex.js";
 import type { LinearClient, LinearIssue } from "./linear.js";
 import { Store, type AuthHold, type Job } from "./store.js";
@@ -80,7 +81,10 @@ class JobFailure extends Error {
 }
 
 class NodeAuthError extends Error {
-  constructor(node: string, error: SharedAuthError) {
+  constructor(
+    readonly node: string,
+    readonly error: SharedAuthError,
+  ) {
     super(`${node}: ${error.message}`);
   }
 }
@@ -92,6 +96,7 @@ function agentFailure(response: RunResult, fallback: string): Error {
     response.outcome === "blocked" ? "human-input" : response.failure,
   );
 }
+const requestReview = "SYMPHONY_REQUEST_REVIEW";
 export type Log = (event: string, details?: unknown) => void;
 // These arguments are displayed for manual copying, never executed by the runner.
 const shellArgument = (value: string) =>
@@ -134,6 +139,7 @@ export class Machine {
       NodeTransport,
       "status" | "dispatch" | "acknowledge" | "cancel" | "hasCommand"
     >,
+    private agy?: Pick<AntigravityRunner, "run" | "checkAuth">,
   ) {}
   private github(r: Repo) {
     const delay = r.pr_ci_init_delay_seconds;
@@ -195,6 +201,7 @@ export class Machine {
   private saveAgentResult(job: Job, write?: () => void) {
     const operationId = job.nodeOperation?.id;
     job.nodeOperation = undefined;
+    job.pendingRoute = undefined;
     if (write) {
       this.store.transaction(() => {
         write();
@@ -236,9 +243,85 @@ export class Machine {
     r: Repo,
     job: Job,
     input: RunInput,
+    labels: string[] = [],
   ): Promise<RunResult> {
-    if (this.jobNode(r, job.role, job) === this.localNode)
-      return this.runner.run(input);
+    const stage = job.role === "execution" ? "lead" : job.role;
+    if (stage === "maintenance") throw new Error("Maintenance runs on Codex");
+    // A disconnected worker owns the original command, even if labels changed.
+    const pending = this.hasNodeOperation(job, "run");
+    const defaults = pending
+      ? (job.pendingRoute ?? legacyStageRoute(this.config, stage))
+      : input.threadId
+        ? (job.route ?? legacyStageRoute(this.config, stage))
+        : stageRoute(this.config, r, stage);
+    const route = stageRoute(
+      this.config,
+      r,
+      stage,
+      pending ? [] : labels,
+      defaults,
+    );
+    // A preflight failure has no thread callback. Attribute the attempt to
+    // its real provider without replacing an older resumable conversation.
+    if (!job.threadId) job.route = defaults;
+    const saveThread = input.onThread;
+    input = {
+      ...input,
+      ...route,
+      ...(route.provider === "antigravity" ? { jobId: job.id } : {}),
+      role: stage === "lead" ? "execution" : stage,
+      onThread: (id) => {
+        job.route = defaults;
+        saveThread?.(id);
+      },
+    };
+    if (stage !== "lead" && route.provider === "antigravity") {
+      input.prompt += `\nUse --repo ${r.github} on gh pr and gh run commands. The temporary workspace has no authenticated remote. Use GitHub to verify the assigned commits.`;
+    }
+    if (stage === "review" && route.provider === "antigravity") {
+      input.prompt += `
+Linear is read-only for this reviewer. The coordinator records all Linear changes. For a human decision or missing authority return blocked_human with the exact question and recovery condition in summary. Use blocked for unavailable external dependencies only. Include this exact marker in the GitHub COMMENT review body with DECISION replaced by your returned decision: [symphony-review ${job.reviewAttempt} DECISION]`;
+    }
+    if (stage === "lead" && route.implementation) {
+      const direct =
+        labels.includes("Symphony mode/Direct") || labels.includes("Direct");
+      const { model, reasoning } = route.implementation;
+      input.direct = direct;
+      if (!pending) {
+        job.awaitingWorkerProof = route.provider === "antigravity" && !direct;
+        if (job.awaitingWorkerProof) this.store.save(job);
+      }
+      if (route.provider === "codex") {
+        input.config = {
+          "agents.enabled": true,
+          "agents.default_subagent_model": model,
+          "agents.default_subagent_reasoning_effort": reasoning,
+        };
+      } else {
+        if (!direct)
+          input.prompt += `\nDelegated handoff override. Keep the issue in the configured In Progress state while delivering. Do not change it to In Review yourself. After all PR handoff requirements pass, end your final response with ${requestReview} on its own line. The coordinator moves the ticket to review after verifying worker evidence. Omit that line for unfinished or blocked work.`;
+        input.developerInstructions = [
+          input.developerInstructions,
+          direct
+            ? "Direct mode. Implement the task yourself."
+            : `Delegated mode. Use Antigravity swarm to assign implementation to workers using model ${model} with ${reasoning} effort. Verify and record the actual worker model and effort in the workpad. If unavailable or not honored, report the blocker; do not switch models or implement directly.`,
+        ].join("\n");
+      }
+    }
+    const local = this.jobNode(r, job.role, job) === this.localNode;
+    if (local) {
+      if (route.provider === "codex") return this.runner.run(input);
+      if (!this.agy) throw new Error("Antigravity runner unavailable");
+      input.workflowPath = this.config.codex.workflow;
+      const result = await this.agy.run(
+        job.workspace
+          ? { ...input, cwd: job.workspace.path, writableRoots: undefined }
+          : input,
+      );
+      if (result.failure === "auth") throw new SharedAuthError("Antigravity");
+      return result;
+    }
+    job.pendingRoute = defaults;
     const { cwd, signal, onThread, skills, writableRoots, ...remoteInput } =
       input;
     const result = await this.dispatchJob(r, job, "run", (node, id) =>
@@ -263,16 +346,22 @@ export class Machine {
         },
         {
           signal,
-          onThread: (threadId, nodeCwd, nodeCodexCommand) => {
+          onThread: (threadId, nodeCwd, command) => {
             job.nodeCwd = nodeCwd;
-            job.nodeCodexCommand = nodeCodexCommand;
+            job.nodeCommand = command;
+            job.nodeCodexCommand = undefined;
             onThread?.(threadId);
           },
         },
       ),
     );
     if (result.failure === "auth")
-      throw new NodeAuthError(job.node!, new SharedAuthError("Codex"));
+      throw new NodeAuthError(
+        job.node!,
+        new SharedAuthError(
+          route.provider === "antigravity" ? "Antigravity" : "Codex",
+        ),
+      );
     return result;
   }
   private async mergeOnNode(
@@ -346,6 +435,8 @@ export class Machine {
       c.data_dir !== this.config.data_dir ||
       JSON.stringify(c.master) !== JSON.stringify(this.config.master) ||
       JSON.stringify(c.dashboard) !== JSON.stringify(this.config.dashboard) ||
+      JSON.stringify(c.antigravity) !==
+        JSON.stringify(this.config.antigravity) ||
       JSON.stringify(c.codex) !== JSON.stringify(this.config.codex) ||
       JSON.stringify(c.linear) !== JSON.stringify(this.config.linear) ||
       JSON.stringify(repositorySettings(c)) !==
@@ -452,6 +543,35 @@ export class Machine {
       })),
     };
   }
+  private resumeCommand(r: Repo, job: Job, threadId: string) {
+    const remote = job.node && job.node !== this.localNode;
+    if (remote && !job.nodeCwd) return null;
+    const agy = job.route?.provider === "antigravity";
+    const command = remote
+      ? (job.nodeCommand ?? job.nodeCodexCommand ?? (agy ? "agy" : "codex"))
+      : agy
+        ? (this.config.antigravity?.command ?? "agy")
+        : this.config.codex.command;
+    const workspace =
+      job.workspace && !this.store.get(`cleaned:${job.id}`)
+        ? job.workspace.path
+        : undefined;
+    if (agy) {
+      if (job.workspace && !workspace) return null;
+      const cwd = job.nodeCwd ?? workspace ?? r.path;
+      return `cd -- ${shellArgument(cwd)} && ${shellArgument(command)} --conversation ${shellArgument(threadId)}`;
+    }
+    return [
+      command,
+      "resume",
+      threadId,
+      "--cd",
+      job.nodeCwd ?? r.path,
+      ...(workspace ? ["--add-dir", workspace] : []),
+    ]
+      .map(shellArgument)
+      .join(" ");
+  }
   private dashboardTickets(r: Repo, jobs: Job[]): DashboardTicket[] {
     const history = jobs.filter(
       (j) => j.repo === r.id && (j.role === "execution" || j.role === "review"),
@@ -532,23 +652,12 @@ export class Machine {
             : (agent?.status ?? null),
         resumeNode:
           agent?.node && agent.node !== this.localNode ? agent.node : null,
+        provider: agent
+          ? ((agent.pendingRoute ?? agent.route)?.provider ?? "codex")
+          : undefined,
         resumeCommand:
-          agent?.threadId &&
-          (!agent.node || agent.node === this.localNode || agent.nodeCwd)
-            ? [
-                agent.node && agent.node !== this.localNode
-                  ? (agent.nodeCodexCommand ?? "codex")
-                  : this.config.codex.command,
-                "resume",
-                agent.threadId,
-                "--cd",
-                agent.nodeCwd ?? r.path,
-                ...(agent.workspace && !this.store.get(`cleaned:${agent.id}`)
-                  ? ["--add-dir", agent.workspace.path]
-                  : []),
-              ]
-                .map(shellArgument)
-                .join(" ")
+          agent && agent.threadId
+            ? this.resumeCommand(r, agent, agent.threadId)
             : null,
         column,
         state,
@@ -756,10 +865,13 @@ export class Machine {
   private authHold(scope: string) {
     return this.store.get<AuthHold | null>(`auth:${scope}`) ?? undefined;
   }
-  private holdForAuth(error: SharedAuthError, repo?: string) {
-    const scope = error.service === "GitHub" && repo ? repo : "all";
+  private holdForAuth(error: SharedAuthError, repo?: string, node?: string) {
+    const scope =
+      (error.service === "GitHub" || error.service === "Antigravity") && repo
+        ? repo
+        : "all";
     if (this.authHold(scope)) return;
-    this.store.set(`auth:${scope}`, { service: error.service });
+    this.store.set(`auth:${scope}`, { service: error.service, node });
     this.log("auth_required", { repo: scope, service: error.service });
   }
   private async resumeAuth(scope: string, repo?: Repo) {
@@ -773,6 +885,13 @@ export class Machine {
           break;
         case "Codex":
           await this.runner.reloadAuthentication();
+          break;
+        case "Antigravity":
+          // Remote login is local to that node. Its next run verifies Resume.
+          if (!hold.node) {
+            if (!this.agy) throw new Error("Antigravity runner unavailable");
+            await this.agy.checkAuth();
+          }
           break;
         case "GitHub":
           await this.github(repo!).masterHealth();
@@ -790,7 +909,10 @@ export class Machine {
       }
       this.log("auth_resumed", { repo: scope, service: hold.service });
     } catch {
-      this.store.set(`auth:${scope}`, { service: hold.service });
+      this.store.set(`auth:${scope}`, {
+        service: hold.service,
+        node: hold.node,
+      });
       this.log("auth_resume_failed", { repo: scope, service: hold.service });
     }
   }
@@ -1003,6 +1125,11 @@ export class Machine {
       .catch((error) => {
         j.summary = String(error);
         if (error instanceof SharedAuthError) this.holdForAuth(error, j.repo);
+        if (
+          error instanceof NodeAuthError &&
+          error.error.service === "Antigravity"
+        )
+          this.holdForAuth(error.error, j.repo, error.node);
         const interruptedNode =
           error instanceof NodeInterruptedError ||
           error instanceof NodeAuthError;
@@ -1068,13 +1195,15 @@ export class Machine {
   }
   private blockJob(r: Repo, j: Job, kind?: JobFailure["kind"]) {
     const review = j.role === "review";
+    const provider =
+      j.route?.provider === "antigravity" ? "Antigravity" : "Codex";
     const phase = review ? "Independent review" : "Execution";
     const queue = review ? r.states.review : r.states.todo;
     const reason =
       kind === "missing-thread"
-        ? `The saved Codex session could not be loaded. Add \`${newSessionLabel}\` to start a fresh session.`
+        ? `The saved ${provider} session could not be loaded. Add \`${newSessionLabel}\` to start a fresh session.`
         : kind === "transient"
-          ? "The Codex connection failed again after one retry. Check connectivity before requeuing."
+          ? `The ${provider} connection failed again after one retry. Check connectivity before requeuing.`
           : kind === "human-input"
             ? `The unattended session requested human input. Check the saved session and record the decision before clearing \`${this.config.linear.needs_human_label}\`.`
             : "The agent did not complete this attempt. Check the runner diagnostics and saved session for the failure.";
@@ -1087,7 +1216,11 @@ export class Machine {
       this.sync({
         issueId: j.issueId,
         state: r.states.blocked,
-        fromStates: review ? [queue] : [queue, r.states.in_progress],
+        fromStates: review
+          ? [queue]
+          : j.awaitingWorkerProof
+            ? [queue, r.states.in_progress, r.states.review]
+            : [queue, r.states.in_progress],
         addLabels:
           kind === "human-input"
             ? [this.config.linear.needs_human_label]
@@ -1107,19 +1240,24 @@ export class Machine {
   }
   private runTicket(r: Repo, j: Job, issue: LinearIssue, input: RunInput) {
     const fresh = issue.labels.includes(newSessionLabel);
-    return this.runAgent(r, j, {
-      ...input,
-      threadId: fresh ? undefined : j.threadId,
-      onThread: (id) => {
-        const changed = j.threadId !== id;
-        j.threadId = id;
-        this.store.transaction(() => {
-          this.store.save(j);
-          if (fresh && changed)
-            this.sync({ issueId: issue.id, removeLabels: [newSessionLabel] });
-        });
+    return this.runAgent(
+      r,
+      j,
+      {
+        ...input,
+        threadId: fresh ? undefined : j.threadId,
+        onThread: (id) => {
+          const changed = j.threadId !== id;
+          j.threadId = id;
+          this.store.transaction(() => {
+            this.store.save(j);
+            if (fresh && changed)
+              this.sync({ issueId: issue.id, removeLabels: [newSessionLabel] });
+          });
+        },
       },
-    });
+      issue.labels,
+    );
   }
   private async includePendingRemoteIssues(
     r: Repo,
@@ -1257,11 +1395,6 @@ export class Machine {
       this.launch(
         j,
         async (signal) => {
-          // The worker retains the original input for an outstanding turn.
-          const route = routing(
-            c,
-            this.hasNodeOperation(j, "run") ? [] : issue.labels,
-          );
           const git = this.github(r);
           if (!j.workspace) {
             signal.throwIfAborted();
@@ -1294,15 +1427,8 @@ export class Machine {
             writableRoots: [j.workspace.path],
             outputFormat: "text",
             skills: [executionSkill],
-            config: {
-              "agents.enabled": true,
-              "agents.default_subagent_model": route.implementation.model,
-              "agents.default_subagent_reasoning_effort":
-                route.implementation.reasoning,
-            },
             developerInstructions: executionInstructions,
             prompt: executionPrompt(c, r, issue, j),
-            ...route.lead,
             signal,
           });
           if (response.outcome === "interrupted") {
@@ -1316,6 +1442,37 @@ export class Machine {
           const pr = await git.findPr(j.workspace.branch);
           if (pr && pr.branch === j.workspace.branch && pr.base === r.branch)
             j.prNumber = pr.number;
+          if (
+            j.awaitingWorkerProof &&
+            latest.state === r.states.in_progress &&
+            !this.skipIssue(latest) &&
+            response.text?.trim().split(/\r?\n/).at(-1) === requestReview
+          ) {
+            if (
+              !pr ||
+              pr.branch !== j.workspace.branch ||
+              pr.base !== r.branch ||
+              pr.state !== "OPEN" ||
+              pr.draft ||
+              !prChecksReady(pr)
+            )
+              throw new JobFailure(
+                "Delegated delivery requires an open, verified PR on the ticket branch",
+              );
+            j.awaitingWorkerProof = false;
+            j.status = "done";
+            j.summary = response.text;
+            j.transientRetryAt = undefined;
+            this.saveAgentResult(j, () =>
+              this.sync({
+                issueId: issue.id,
+                fromStates: [r.states.in_progress],
+                state: r.states.review,
+              }),
+            );
+            return;
+          }
+          j.awaitingWorkerProof = false;
           j.summary = response.text;
           j.fingerprint = latest.updatedAt;
           j.transientRetryAt = undefined;
@@ -1394,6 +1551,17 @@ export class Machine {
               this.hasNodeOperation(execution, "run"))))
       )
         continue;
+      // A Lead may have written Linear before the CLI failed or the launcher
+      // crashed. Only a verified completion can admit this delegated delivery.
+      if (!pending && execution?.awaitingWorkerProof) {
+        this.sync({
+          issueId: issue.id,
+          fromStates: [r.states.review],
+          state: r.states.blocked,
+          comment: `The delegated Lead did not complete worker verification. Return the ticket to ${r.states.todo} to resume the Lead before independent review.`,
+        });
+        continue;
+      }
       const own = issue.prUrls
         .map((u) =>
           u.match(
@@ -1465,6 +1633,7 @@ export class Machine {
           continue;
         }
         j.fingerprint = fingerprint;
+        j.reviewAttempt = randomUUID();
         j.prNumber = number;
         j.head = pr.head;
       }
@@ -1489,7 +1658,6 @@ export class Machine {
               head,
               j.reviewedHead,
             ),
-            ...this.config.codex.review,
             signal,
           });
           if (response.outcome === "interrupted") {
@@ -1501,6 +1669,14 @@ export class Machine {
           if (response.outcome !== "completed" || !response.result)
             throw agentFailure(response, `Review ${response.outcome}`);
           const result = response.result;
+          if (
+            (result.prNumber !== undefined ||
+              j.route?.provider === "antigravity") &&
+            result.prNumber !== number
+          )
+            throw new JobFailure(
+              "Reviewer did not return the assigned PR number",
+            );
           j.transientRetryAt = undefined;
           j.summary = result.summary;
           j.status = "done";
@@ -1522,7 +1698,25 @@ export class Machine {
             this.saveAgentResult(j);
             return;
           }
-          j.reviewedHead = head;
+          if (
+            j.route?.provider === "antigravity" &&
+            result.decision !== "blocked"
+          ) {
+            const marker = `[symphony-review ${j.reviewAttempt} ${result.decision}]`;
+            if (
+              !j.reviewAttempt ||
+              !reviewedContext.reviews.some(
+                (review) =>
+                  review.commitId === head &&
+                  review.state === "COMMENTED" &&
+                  review.body.includes(marker),
+              )
+            )
+              throw new JobFailure(
+                "Missing GitHub COMMENT review for the current attempt, decision and PR head",
+              );
+          }
+          if (result.decision !== "blocked") j.reviewedHead = head;
           j.fingerprint = JSON.stringify([
             current.head,
             latestIssue.title,
@@ -1556,6 +1750,9 @@ export class Machine {
             this.sync({
               issueId: issue.id,
               state: r.states.blocked,
+              addLabels: result.humanDecision
+                ? [this.config.linear.needs_human_label]
+                : undefined,
               comment: result.summary,
             });
           } else
@@ -1980,7 +2177,6 @@ export class Machine {
           developerInstructions: contract(this.config, planner),
           prompt: `${contract(this.config, planner)}
 You are the Merge planning agent for group ${group.id}, separate from the programmatic coordinator that executes merges. The candidate's project's Ready to merge status is the authoritative completed-review handoff, including when needs-human remains. This group has fixed membership, even for a single candidate. Decide which candidates should merge and in which order. The coordinator retains this order across individual merges; later Ready PRs wait for a later group. Read related Linear issues and relevant PR changes as needed. Prioritize CI repair, dependencies and product priorities. Assess overlap and concrete integration risks between these changes (interfaces, data/migrations, shared behavior and delivery order as applicable); do not repeat the independent code review or introduce style/extra-scope requirements. If a candidate needs actionable work or has an identified unavailable prerequisite, record a concise finding and PR evidence link on its Linear ticket and use its project mapping for the Todo or Blocked transition respectively; human decision blockers also need an explicit escalation and ${this.config.linear.needs_human_label}. Normal pending CI is polled by the coordinator, not a reason to mark Blocked. Do not merge, update/rebase branches, resolve conflicts, or edit code. Conflicts return to Todo for the original Lead. When returning Ready work to Todo, remove the resolved needs-human label so it can resume; retain it only for a new unresolved human question. Do not repeat review based on timestamps or missing local approval records. Return decision done and issueIds in merge order (a subset is permitted), with rationale in summary. Candidate project mappings: ${JSON.stringify(projectStates)}. Candidates: ${JSON.stringify(group.candidates)}`,
-          ...this.config.codex.review,
           signal,
           onThread: (id) => {
             j.threadId = id;
@@ -2000,6 +2196,8 @@ You are the Merge planning agent for group ${group.id}, separate from the progra
             response,
             response.result?.summary ?? "Merge planning failed",
           );
+        if (j.route?.provider === "antigravity" && !response.result.issueIds)
+          throw new JobFailure("Missing Antigravity merge order");
         const order = response.result.issueIds ?? [];
         if (
           new Set(order).size !== order.length ||

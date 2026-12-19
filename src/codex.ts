@@ -11,13 +11,20 @@ export interface AgentResult {
     | "blocked"
     | "done";
   summary: string;
+  humanDecision?: boolean;
   prNumber?: number;
   issueIds?: string[];
 }
 
 export interface RunInput {
+  jobId?: string;
+  workflowPath?: string;
   threadId?: string;
   title?: string;
+  provider?: "codex" | "antigravity";
+  role?: "execution" | "review" | "merge";
+  implementation?: { model: string; reasoning: string };
+  direct?: boolean;
   cwd: string;
   prompt: string;
   model?: string;
@@ -50,7 +57,7 @@ const decisions = [
 ];
 // All fields are required on the wire because strict structured output uses
 // nullable fields for optional values. The public result omits null values.
-const outputSchema = {
+export const outputSchema = {
   type: "object",
   properties: {
     decision: { type: "string", enum: decisions },
@@ -102,10 +109,11 @@ function classifyFailure(
     return "transient";
 }
 
-function parseResult(text: string): AgentResult {
+export function parseResult(text: string): AgentResult {
   const value = object(JSON.parse(text));
   if (
-    !decisions.includes(String(value.decision)) ||
+    typeof value.decision !== "string" ||
+    !decisions.includes(value.decision) ||
     typeof value.summary !== "string" ||
     (value.prNumber != null &&
       (!Number.isInteger(value.prNumber) || Number(value.prNumber) < 1)) ||

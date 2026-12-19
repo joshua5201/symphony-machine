@@ -2,9 +2,14 @@ import { DatabaseSync } from "node:sqlite";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import type { MaintenanceScan } from "./maintenance.js";
+import type { AgentRoute } from "./config.js";
 import type { AuthService } from "./recovery.js";
 
-export type AuthHold = { service: AuthService; resumeRequested?: boolean };
+export type AuthHold = {
+  service: AuthService;
+  resumeRequested?: boolean;
+  node?: string;
+};
 
 export type Job = {
   id: string;
@@ -15,7 +20,11 @@ export type Job = {
   status: "running" | "waiting" | "blocked" | "done" | "failed";
   node?: string;
   nodeCwd?: string;
-  nodeCodexCommand?: string;
+  nodeCodexCommand?: string; // Legacy resume executable.
+  nodeCommand?: string;
+  // Keep defaults with the session. Linear overrides are resolved per turn.
+  route?: AgentRoute;
+  pendingRoute?: AgentRoute;
   nodeOperation?: { id: string; kind: "prepare" | "run" | "cleanup" };
   threadId?: string;
   // Recovery evidence retained for executions created by the old phase runner.
@@ -28,6 +37,9 @@ export type Job = {
   head?: string;
   // Last completed independent PR review; discussion remains on GitHub.
   reviewedHead?: string;
+  reviewAttempt?: string;
+  // Persist before launching a delegated Lead, including across node reconnect.
+  awaitingWorkerProof?: boolean;
   fingerprint?: string;
   transientRetryAt?: number;
   summary?: string;

@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { writeFileSync } from "node:fs";
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
@@ -8,11 +9,14 @@ import test, { type TestContext } from "node:test";
 import { setImmediate as settle } from "node:timers/promises";
 import type { RunResult } from "../src/codex.js";
 import {
+  nodePollPath,
+  nodePollResponse,
   NodeTransport,
   NodeUnavailableError,
   type NodeCommand,
 } from "../src/node-transport.js";
 import { NodeWorker } from "../src/node-worker.js";
+import { SharedAuthError } from "../src/recovery.js";
 
 function fixture(t: TestContext) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "symphony-node-")));
@@ -132,6 +136,189 @@ test("authenticated worker delivers a turn completed while the master was unavai
     restarted.dispatch("worker", "turn-1", command),
     /already used/,
   );
+});
+
+test("Antigravity worker resumes the assigned conversation in its ticket worktree and recovers the result once", async (t) => {
+  const { master, workerOptions, command, repository, createTransport } =
+    fixture(t);
+  const { port } = await master.start();
+  const masterUrl = `http://127.0.0.1:${port}`;
+  const masterWorkspace = "/master/ticket worktree";
+  const workspace = join(repository, ".symphony/worktrees/eng-1");
+  mkdirSync(workspace, { recursive: true });
+  const conversation = "agy-conversation-1";
+  const assignment = {
+    ...command,
+    issueIdentifier: "ENG-1",
+    input: {
+      ...command.input,
+      provider: "antigravity",
+      role: "execution",
+      jobId: "stable-job-id",
+      threadId: conversation,
+      model: "gemini-4-neon",
+      reasoning: "high",
+      outputFormat: "json",
+      direct: false,
+      implementation: { model: "gemini-4-carbon", reasoning: "medium" },
+      prompt: `${command.input.prompt} Work in ${JSON.stringify(masterWorkspace)}.`,
+      developerInstructions: `Review ${JSON.stringify(command.paths.workflow)}.`,
+    },
+    paths: { ...command.paths, workspace: masterWorkspace },
+  } satisfies NodeCommand;
+  let runs = 0;
+  let finish!: (result: RunResult) => void;
+  const turn = new Promise<RunResult>((resolve) => {
+    finish = resolve;
+  });
+  const options = {
+    ...workerOptions,
+    masterUrl,
+    antigravityCommand: "/worker tools/bin/agy",
+    codex: {
+      failure: undefined,
+      async run(): Promise<RunResult> {
+        assert.fail("Antigravity assignment reached Codex");
+      },
+    },
+    antigravity: {
+      run(input) {
+        runs++;
+        assert.equal(input.cwd, workspace);
+        assert.equal(input.writableRoots, undefined);
+        assert.equal(input.threadId, conversation);
+        assert.equal(input.jobId, "stable-job-id");
+        assert.equal(input.workflowPath, workerOptions.workflow);
+        assert.equal(input.role, "execution");
+        assert.equal(input.model, assignment.input.model);
+        assert.equal(input.reasoning, assignment.input.reasoning);
+        assert.equal(input.direct, false);
+        assert.deepEqual(input.implementation, assignment.input.implementation);
+        assert.equal(
+          input.prompt,
+          `Read ${JSON.stringify(workerOptions.workflow)} and ${JSON.stringify(join(repository, "AGENTS.md"))}. Work in ${JSON.stringify(workspace)}.`,
+        );
+        assert.equal(
+          input.developerInstructions,
+          `Review ${JSON.stringify(workerOptions.workflow)}.`,
+        );
+        input.onThread?.(conversation);
+        return turn;
+      },
+    },
+  } satisfies ConstructorParameters<typeof NodeWorker>[0];
+  const worker = new NodeWorker(options);
+  await worker.pollOnce();
+  const detached = assert.rejects(
+    master.dispatch("worker", "agy-turn-1", assignment),
+    NodeUnavailableError,
+  );
+  await worker.pollOnce();
+  await worker.pollOnce();
+  await master.close();
+  await detached;
+
+  const expected = {
+    threadId: conversation,
+    outcome: "completed",
+    result: { decision: "review", summary: "Ready for review", prNumber: 42 },
+  } satisfies RunResult;
+  finish(expected);
+  await settle();
+  const restarted = createTransport(port);
+  await restarted.start();
+  const recoveredWorker = new NodeWorker(options);
+  await recoveredWorker.pollOnce();
+  const threads: unknown[] = [];
+  const result = await restarted.dispatch("worker", "agy-turn-1", assignment, {
+    existingOnly: true,
+    onThread: (...thread) => threads.push(thread),
+  });
+  assert.deepEqual(result, expected);
+  assert.deepEqual(threads, [
+    [conversation, workspace, options.antigravityCommand],
+  ]);
+  assert.equal(runs, 1);
+  restarted.acknowledge("worker", "agy-turn-1");
+  await assert.rejects(
+    restarted.dispatch("worker", "agy-turn-1", assignment),
+    /already used/,
+  );
+});
+
+test("a legacy worker cannot receive new or previously queued Antigravity commands", async (t) => {
+  const { master, command, workerOptions } = fixture(t);
+  const { port } = await master.start();
+  const installationId = randomUUID();
+  const assignment = {
+    ...command,
+    input: { ...command.input, provider: "antigravity" },
+  } satisfies NodeCommand;
+  const poll = async (antigravity?: true) => {
+    const response = await fetch(`http://127.0.0.1:${port}${nodePollPath}`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${workerOptions.token}`,
+        "x-symphony-node": workerOptions.nodeId,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ installationId, antigravity, reports: [] }),
+    });
+    assert.equal(response.status, 200);
+    return nodePollResponse.parse(await response.json());
+  };
+  await poll();
+  await assert.rejects(
+    master.dispatch("worker", "not-queued", assignment),
+    (error) =>
+      error instanceof NodeUnavailableError &&
+      /does not support Antigravity/.test(error.message),
+  );
+  assert.equal(master.hasCommand("worker", "not-queued"), false);
+
+  await poll(true);
+  const detached = assert.rejects(
+    master.dispatch("worker", "queued", assignment),
+    /does not support Antigravity/,
+  );
+  assert.deepEqual((await poll()).commands, []);
+  await detached;
+  assert.equal(master.hasCommand("worker", "queued"), true);
+  assert.deepEqual((await poll(true)).commands, [
+    { id: "queued", command: assignment },
+  ]);
+});
+
+test("Antigravity authentication failure from the worker retains its service", async (t) => {
+  const { master, workerOptions, command } = fixture(t);
+  const { port } = await master.start();
+  const worker = new NodeWorker({
+    ...workerOptions,
+    masterUrl: `http://127.0.0.1:${port}`,
+    codex: {
+      failure: undefined,
+      async run() {
+        assert.fail("Antigravity assignment reached Codex");
+      },
+    },
+    antigravity: {
+      async run() {
+        throw new SharedAuthError("Antigravity");
+      },
+    },
+  });
+  await worker.pollOnce();
+  const pending = assert.rejects(
+    master.dispatch("worker", "agy-auth", {
+      ...command,
+      input: { ...command.input, provider: "antigravity" },
+    }),
+    (error) =>
+      error instanceof SharedAuthError && error.service === "Antigravity",
+  );
+  await worker.pollOnce();
+  await worker.pollOnce();
+  await pending;
 });
 
 test("master can cancel an already running turn by command ID", async (t) => {

@@ -12,6 +12,7 @@ export type DashboardTicket = {
   mode: "Direct" | "Delegated" | null;
   role: "execution" | "review" | null;
   agentStatus: Job["status"] | null;
+  provider?: "codex" | "antigravity";
   resumeNode?: string | null;
   resumeCommand: string | null;
   column:

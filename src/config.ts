@@ -10,11 +10,44 @@ const concurrency = z.object({
   reviews: positive.default(1),
   maintenance_scans: positive.default(1),
 });
+const codexReasoning = z.enum([
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+  "ultra",
+]);
+const antigravityReasoning = z.enum([
+  "none",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+]);
 const role = z.object({
   model: z.string().default("gpt-6.2-sol"),
-  reasoning: z
-    .enum(["low", "medium", "high", "xhigh", "max", "ultra"])
-    .default("xhigh"),
+  reasoning: codexReasoning.default("xhigh"),
+});
+const provider = z.enum(["codex", "antigravity"]);
+const agentRole = z.strictObject({
+  provider: provider.optional(),
+  model: z.string().optional(),
+  reasoning: z.string().optional(),
+});
+const agentStages = z.strictObject({
+  lead: agentRole.optional(),
+  implementation: agentRole.optional(),
+  review: agentRole.optional(),
+  merge: agentRole.optional(),
+});
+const antigravitySettings = z.strictObject({
+  command: z.string().min(1).default("agy"),
+  linear_mcp_server: z
+    .string()
+    .regex(/^[a-zA-Z0-9_-]+$/)
+    .default("linear"),
 });
 const slug = z.string().regex(/^[a-zA-Z0-9_-]+$/);
 const secret = z
@@ -64,6 +97,7 @@ const schema = z.object({
     })
     .prefault({}),
   codex: codexSettings,
+  antigravity: antigravitySettings.optional(),
   polling: z
     .object({
       linear_seconds: positive.default(120),
@@ -97,6 +131,7 @@ const schema = z.object({
       z.object({
         id: slug,
         nodes: stages.optional(),
+        agents: agentStages.optional(),
         path: z.string(),
         github: z.string().regex(/^[^/\s]+\/[^/\s]+$/),
         branch: z.string().default("master"),
@@ -126,6 +161,12 @@ const schema = z.object({
 });
 export type Config = z.infer<typeof schema>;
 export type Repo = Config["repositories"][number];
+type AgentStage = "lead" | "review" | "merge";
+type AgentSelection = { model: string; reasoning: string };
+export type AgentRoute = AgentSelection & {
+  provider: z.infer<typeof provider>;
+  implementation?: AgentSelection;
+};
 export function expand(p: string, base = process.cwd()): string {
   return resolve(
     base,
@@ -162,7 +203,12 @@ export function loadConfig(file: string): Config {
   }
   const targets = new Map<
     string,
-    { mergeNode: string; workflows: string; targetDelay?: number }
+    {
+      mergeNode: string;
+      mergeRoute: AgentRoute;
+      workflows: string;
+      targetDelay?: number;
+    }
   >();
   for (const r of c.repositories) {
     for (const node of Object.values(r.nodes ?? {})) {
@@ -171,12 +217,21 @@ export function loadConfig(file: string): Config {
     }
     const target = r.github.toLowerCase() + ":" + r.branch;
     const mergeNode = r.nodes?.merge ?? local;
+    const mergeRoute = stageRoute(c, r, "merge");
+    stageRoute(c, r, "lead");
+    stageRoute(c, r, "review");
     const previous = targets.get(target);
     const workflows = JSON.stringify([...new Set(r.required_workflows)].sort());
     if (previous && previous.mergeNode !== mergeNode)
       throw new Error(
         `Projects sharing ${target} must use the same merge node`,
       );
+    for (const field of ["provider", "model", "reasoning"] as const) {
+      if (previous && previous.mergeRoute[field] !== mergeRoute[field])
+        throw new Error(
+          `Projects sharing ${target} must use the same agents.merge.${field}`,
+        );
+    }
     if (previous && previous.workflows !== workflows)
       throw new Error(
         `Projects sharing ${target} must use the same required workflows`,
@@ -187,6 +242,7 @@ export function loadConfig(file: string): Config {
       );
     targets.set(target, {
       mergeNode,
+      mergeRoute,
       workflows,
       targetDelay: r.target_ci_init_delay_seconds,
     });
@@ -215,27 +271,141 @@ export function gitConfig(r: Repo) {
     requiredWorkflows: r.required_workflows,
   };
 }
-export function routing(c: Config, labels: string[]) {
-  const value = (prefix: string, fallback: string) => {
-    const found = labels
-      .filter((l) => l.startsWith(prefix + "/"))
-      .map((l) => l.slice(prefix.length + 1));
-    if (found.length > 1) throw new Error(`Conflicting ${prefix} labels`);
-    return found[0] ?? fallback;
-  };
+function labelValue(labels: string[], prefix: string) {
+  const found = labels.filter((label) => label.startsWith(`${prefix}/`));
+  if (found.length > 1) throw new Error(`Conflicting ${prefix} labels`);
+  return found[0]?.slice(prefix.length + 1);
+}
+
+function antigravityModelEffort(model: string): string | undefined {
+  return /-(none|low|medium|high|xhigh|max)$/.exec(model)?.[1];
+}
+
+function roleDefaults(
+  provider: AgentRoute["provider"],
+  configured?: Partial<AgentSelection>,
+  fallback?: AgentSelection,
+): AgentSelection {
+  const model = configured?.model ?? fallback?.model ?? "";
+  const suffix =
+    provider === "antigravity" && configured?.model
+      ? antigravityModelEffort(model)
+      : undefined;
   return {
-    lead: {
-      model: value("Lead model", c.codex.lead.model),
-      reasoning: value("Lead reasoning", c.codex.lead.reasoning),
-    },
-    implementation: {
-      model: value("Implementation model", c.codex.implementation.model),
-      reasoning: value(
-        "Implementation reasoning",
-        c.codex.implementation.reasoning,
-      ),
-    },
+    model,
+    reasoning: configured?.reasoning ?? suffix ?? fallback?.reasoning ?? "",
   };
+}
+
+function validateSelection(
+  provider: AgentRoute["provider"],
+  settings: AgentSelection,
+  path: string,
+  labels: string[],
+  labelPrefix?: "Lead" | "Implementation",
+): AgentSelection {
+  const modelOverride =
+    labelPrefix && labelValue(labels, `${labelPrefix} model`);
+  const reasoningOverride =
+    labelPrefix && labelValue(labels, `${labelPrefix} reasoning`);
+  if (labelPrefix && labelValue(labels, `${labelPrefix} speed`) !== undefined)
+    throw new Error(`${labelPrefix} speed labels are unsupported`);
+  const model = modelOverride ?? settings.model;
+  const reasoning = reasoningOverride ?? settings.reasoning;
+  const modelField =
+    modelOverride === undefined
+      ? `${path}.model`
+      : `${labelPrefix} model label`;
+  const reasoningField =
+    reasoningOverride === undefined
+      ? `${path}.reasoning`
+      : `${labelPrefix} reasoning label`;
+  if (
+    !model.trim() ||
+    (provider === "antigravity" && !/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(model))
+  )
+    throw new Error(`${modelField} requires a valid ${provider} model`);
+  const efforts =
+    provider === "antigravity" ? antigravityReasoning : codexReasoning;
+  if (!efforts.safeParse(reasoning).success)
+    throw new Error(
+      `${reasoningField} requires a ${provider} effort (${efforts.options.join(", ")})`,
+    );
+  if (provider === "antigravity") {
+    const modelEffort = antigravityModelEffort(model);
+    if (modelEffort && reasoning !== modelEffort)
+      throw new Error(
+        `${reasoningField} conflicts with the ${modelEffort} effort in ${modelField}`,
+      );
+  }
+  return { model, reasoning };
+}
+
+function resolveStage(
+  c: Config,
+  stage: AgentStage,
+  labels: string[],
+  r?: Repo,
+  pinned?: AgentRoute,
+): AgentRoute {
+  const configured = pinned ?? r?.agents?.[stage];
+  const provider = configured?.provider ?? "codex";
+  const path = r ? `${r.id}.agents` : "codex";
+  const fallback =
+    provider === "codex"
+      ? c.codex[stage === "merge" ? "review" : stage]
+      : undefined;
+  const defaults = roleDefaults(provider, configured, fallback);
+  const selection = validateSelection(
+    provider,
+    defaults,
+    `${path}.${stage}`,
+    labels,
+    stage === "lead" ? "Lead" : undefined,
+  );
+  if (stage !== "lead") return { provider, ...selection };
+
+  const impl = pinned ? undefined : r?.agents?.implementation;
+  const implementation = roleDefaults(
+    provider,
+    pinned?.implementation ?? impl,
+    provider === "codex" ? c.codex.implementation : defaults,
+  );
+  if (labels.includes("Symphony mode/Direct") || labels.includes("Direct"))
+    return { provider, ...selection, implementation };
+  if (impl?.provider && impl.provider !== provider)
+    throw new Error(
+      `${path}.implementation.provider must match ${path}.lead.provider`,
+    );
+  return {
+    provider,
+    ...selection,
+    implementation: validateSelection(
+      provider,
+      implementation,
+      `${path}.implementation`,
+      labels,
+      "Implementation",
+    ),
+  };
+}
+
+export function stageRoute(
+  c: Config,
+  r: Repo,
+  stage: AgentStage,
+  labels: string[] = [],
+  pinned?: AgentRoute,
+): AgentRoute {
+  return resolveStage(c, stage, labels, r, pinned);
+}
+
+export function legacyStageRoute(
+  c: Config,
+  stage: AgentStage,
+  labels: string[] = [],
+): AgentRoute {
+  return resolveStage(c, stage, labels);
 }
 
 const workerSchema = z.object({
@@ -244,6 +414,7 @@ const workerSchema = z.object({
   key: secret,
   data_dir: z.string().default("~/.local/state/symphony-worker"),
   codex: codexSettings,
+  antigravity: antigravitySettings.optional(),
   repositories: z.record(
     slug,
     z.object({
