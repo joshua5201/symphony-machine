@@ -1726,8 +1726,7 @@ test("independent PR review promotes Direct delivery to the configured ready sta
   assert.match(prompt, /independent Code Reviewer/);
   assert.match(prompt, /First independent PR review/);
   assert.match(prompt, /設計風險檢查/);
-  assert.match(prompt, /if\/else.*credentials/);
-  assert.match(prompt, /boundary validation, idempotency/);
+  assert.match(prompt, /測試取捨/);
   assert.match(prompt, /GitHub PR/);
   f.codex.runs[0].finish({
     outcome: "completed",
