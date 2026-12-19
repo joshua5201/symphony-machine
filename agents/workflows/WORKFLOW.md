@@ -210,7 +210,7 @@ Direct mode 由 Lead 執行同樣的實作責任，不派 worker。完成後仍�
 
 ### Lead 自查與驗證證據
 
-Lead 保留一般開發自查責任，讀取實際 change 與 evidence，確認 plan contract、外部 correctness、本次 code style 與合理 test coverage；Direct 也適用。這不取代下述獨立 Code Reviewer 的正式 review。測試應能辨識必要 contract 被破壞，不要求固定 coverage 百分比或所有測試類型。
+Lead 依下方「設計風險檢查」自查，讀取實際 change 與 evidence，確認 plan contract、外部 correctness、本次 code style 與合理 test coverage；Direct 也適用。這不取代下述獨立 Code Reviewer 的正式 review。測試應能辨識必要 contract 被破壞，不要求固定 coverage 百分比或所有測試類型。
 
 Lead 必須雙向核對追溯表：每條範圍內 REQ 都有相符的設計／實作與逐項 AC 證據，每項交付設計／行為也都能回到 REQ 或其必要技術支援理由。逐條核對非機能條件的量測環境與判準、必要失敗／邊界情境，以及證據對應的契約版本和 commit。未驗證、失敗或受阻明列，不以其他測試通過抵銷。發現規格本身不足依 resume 處理；實作未滿足既定要件則修正實作，不反向修改要件讓測試通過。
 
@@ -238,11 +238,23 @@ Lead 必須在 PR 記錄需要／不需要人類 code review 的理由，並在 
 
 任何階段發現需要人類決策、需求變更或尚缺操作／費用授權，一律依 resume 進 Blocked＋`needs-human`，記錄待決問題與恢復條件；review 中發現也適用，不能留在 In Review 等決策。既有明確核准已涵蓋同一決策或操作時，引用其範圍與來源，不重問。In Review 的 human code review 不承擔待決事項，也不能把未完成實作包裝成待人類 review。
 
+### 設計風險檢查
+
+Lead 自查與獨立 Reviewer 都要依本輪變更選用下列問題，沿實際呼叫路徑核對契約與保障。Code smell 是調查線索，無須逐項填表。阻擋時指出位置、觸發條件、影響與證據，說明本次引入或加劇的缺陷。語法偏好或單純可能的未來需求不足以阻擋。
+
+- **分派完整性**。對新增或改動的 enum／union 等封閉集合，檢查三元、if/else、switch default 或查表預設值有沒有將「非 A」當成「必為 B」。契約要求逐一對應時，若漏列成員會靜默套用另一成員的名稱、憑證或行為，列為 blocking design finding。指出隱含對應及漏改後果，例如新增 provider 時仍會選用 OpenAI 的 key。依語言採完整映射（如 TypeScript 的 `satisfies Record<Provider, Client>`）、可檢查遺漏的 exhaustive switch 或等效編譯期保障。無須實作假想成員。一般布林開關、有契約依據的「A 與其他全部」分組及已證明完整的映射均放行。
+- **合法狀態**。互斥旗標、可選欄位或狀態轉移能否產生違反契約的組合，例如成功卻缺少必要結果？確認建構與轉移時的限制。
+- **事實來源**。同一規則或狀態由誰決定？核對多處寫入、衍生資料與快取在更新或恢復後能否一致。
+- **錯誤語意**。失敗、未知、缺值與合法空結果是否被混用？核對 fallback 的契約依據與呼叫端反應。
+- **修改範圍與隱含耦合**。同一決策分散在哪些地方？是否漏改其中一處，或依賴介面沒表達、呼叫端也沒保證的初始化順序？
+- **型別保證**。外部資料進入系統時在哪裡驗證？斷言、非空假設、寬泛型別或可互換的識別碼是否掩蓋可到達的錯誤？已有可靠驗證或契約保證時無須重複檢查。
+- **恢復與資源歸屬**。副作用重試、並行、中斷或成功後回應遺失時會怎樣？檢查冪等保障、檢查與操作之間的競態，以及取消或失敗時誰能安全釋放哪些資源。
+
 ### 獨立 Code Reviewer
 
 每份 PR 都必須由未參與本次實作的 Code Reviewer 正式審查，包括 Direct。Runner 以獨立 review turn 接手；手動 Execute 由 Lead 依下節派工。Reviewer 不改程式、不 merge；修正與證據補齊交回原 Lead，通常沿用 branch／PR／workpad。
 
-首輪檢查完整 PR diff、已核准要件及直接受影響的既有 context，涵蓋：
+Reviewer 依「設計風險檢查」審查本輪範圍。首輪檢查完整 PR diff、已核准要件及直接受影響的既有 context，涵蓋：
 
 - 要件／功能 correctness、設計與 interface 的一致性。
 - 錯誤處理、恢復及資料一致性。
