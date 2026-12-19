@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { spawn } from "node:child_process";
 import {
   mkdirSync,
   readFileSync,
@@ -9,6 +10,21 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+
+// The detached process keeps its PID across exec. A launcher crash closes
+// stdin, so an untracked process exits without starting the task.
+const gatedLaunch = `IFS= read -r launch && [ "$launch" = 1 ] || exit 1
+exec "$@" </dev/null`;
+
+export function spawnGatedAgy(command: string, args: string[], cwd: string) {
+  return spawn(
+    "/bin/sh",
+    ["-c", gatedLaunch, "symphony-agy", command, ...args],
+    { cwd, detached: true, stdio: ["pipe", "pipe", "pipe"] },
+  );
+}
+
+export const agyLaunchAuthorization = "1\n";
 
 // The detached CLI can outlive the master or node. Record the child before
 // publishing its conversation ID, including a job key while waiting for init.

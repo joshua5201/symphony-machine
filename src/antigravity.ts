@@ -1,5 +1,9 @@
-import { AgyOwner } from "./agy-owner.js";
-import { execFile, spawn } from "node:child_process";
+import {
+  AgyOwner,
+  agyLaunchAuthorization,
+  spawnGatedAgy,
+} from "./agy-owner.js";
+import { execFile } from "node:child_process";
 import { resolve } from "node:path";
 import { realpathSync } from "node:fs";
 import { createInterface } from "node:readline";
@@ -448,7 +452,10 @@ export class AntigravityRunner {
       .join("\n\n");
     args.push(`--print=${implementationModel ? "/swarm " : ""}${prompt}`);
 
-    const detached = process.platform !== "win32";
+    if (process.platform === "win32")
+      return failureResult(
+        "Antigravity CLI launch requires same-process exec support on this host",
+      );
     const owner = new AgyOwner(this.command);
     let child;
     try {
@@ -462,13 +469,10 @@ export class AntigravityRunner {
           "transient",
         );
       }
-      child = spawn(this.command, args, {
-        cwd,
-        detached,
-        stdio: ["ignore", "pipe", "pipe"],
-      });
+      child = spawnGatedAgy(this.command, args, cwd);
       if (child.pid) owner.track(child.pid);
     } catch {
+      child?.stdin.destroy();
       child?.kill();
       owner.release();
       return failureResult("Could not start the configured Antigravity CLI");
@@ -489,8 +493,7 @@ export class AntigravityRunner {
     const sendSignal = (signal: NodeJS.Signals) => {
       if (child.pid === undefined) return;
       try {
-        if (detached) process.kill(-child.pid, signal);
-        else child.kill(signal);
+        process.kill(-child.pid, signal);
       } catch {
         // The child may have exited before we delivered the signal.
       }
@@ -664,7 +667,13 @@ export class AntigravityRunner {
       }
     });
     input.signal?.addEventListener("abort", stop, { once: true });
+    child.stdin.on("error", () => {
+      spawnFailed = true;
+      stop();
+    });
     if (input.signal?.aborted) stop();
+    if (!input.signal?.aborted && child.pid)
+      child.stdin.end(agyLaunchAuthorization);
 
     try {
       const { code, signal } = await completion;

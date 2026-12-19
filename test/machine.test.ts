@@ -2263,3 +2263,54 @@ for (const scenario of [
     if (!blocked) assert.equal(f.store.jobs()[0].reviewedHead, undefined);
   });
 }
+
+test("a failed delegated Lead cannot hand off by writing In Review before the CLI exits", async (t) => {
+  const task = issue(1, { prUrls: [pr(1).url] });
+  const f = await fixture(t, [task]);
+  f.config.repositories[0].agents = { lead: neon };
+  f.github.prs.set(1, pr(1));
+  await f.machine.tick(1000);
+  await until(() => f.agy.runs.length === 1);
+  await f.linear.updateIssue(task.id, { state: "In Review" });
+  f.agy.runs[0].finish({ outcome: "failed", error: "Missing worker evidence" });
+  await f.machine.drain();
+  assert.equal(f.linear.issues.get(task.id)?.state, "Blocked");
+  f.restart();
+  await f.linear.updateIssue(task.id, { state: "In Review" });
+  await f.machine.tick(3000);
+  await f.machine.drain();
+  assert.equal(f.codex.runs.length, 0);
+  assert.equal(f.linear.issues.get(task.id)?.state, "Blocked");
+  await f.linear.updateIssue(task.id, { state: "Todo" });
+  await f.machine.tick(5000);
+  await until(() => f.agy.runs.length === 2);
+  assert.equal(f.agy.runs[1].input.threadId, "thread-1");
+  assert.match(f.agy.runs[1].input.prompt, /SYMPHONY_REQUEST_REVIEW/);
+  await f.linear.updateIssue(task.id, { state: "In Progress" });
+  f.agy.runs[1].finish({
+    outcome: "completed",
+    text: "Verified worker and PR.\nSYMPHONY_REQUEST_REVIEW",
+  });
+  await f.machine.drain();
+  assert.equal(f.linear.issues.get(task.id)?.state, "In Review");
+  await f.machine.tick(7000);
+  await until(() => f.codex.runs.length === 1);
+  assert.equal(f.codex.runs[0].input.role, "review");
+});
+
+test("an interrupted delegated Lead cannot bypass worker verification across restart", async (t) => {
+  const task = issue(1, { prUrls: [pr(1).url] });
+  const f = await fixture(t, [task]);
+  f.config.repositories[0].agents = { lead: neon };
+  f.github.prs.set(1, pr(1));
+  await f.machine.tick(1000);
+  await until(() => f.agy.runs.length === 1);
+  await f.linear.updateIssue(task.id, { state: "In Review" });
+  f.agy.runs[0].finish({ outcome: "interrupted" });
+  await f.machine.drain();
+  f.restart();
+  await f.machine.tick(3000);
+  await f.machine.drain();
+  assert.equal(f.codex.runs.length, 0);
+  assert.equal(f.linear.issues.get(task.id)?.state, "Blocked");
+});

@@ -38,6 +38,8 @@ export type Job = {
   // Last completed independent PR review; discussion remains on GitHub.
   reviewedHead?: string;
   reviewAttempt?: string;
+  // Persist before launching a delegated Lead, including across node reconnect.
+  awaitingWorkerProof?: boolean;
   fingerprint?: string;
   transientRetryAt?: number;
   summary?: string;

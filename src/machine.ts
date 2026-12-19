@@ -96,6 +96,7 @@ function agentFailure(response: RunResult, fallback: string): Error {
     response.outcome === "blocked" ? "human-input" : response.failure,
   );
 }
+const requestReview = "SYMPHONY_REQUEST_REVIEW";
 export type Log = (event: string, details?: unknown) => void;
 // These arguments are displayed for manual copying, never executed by the runner.
 const shellArgument = (value: string) =>
@@ -286,6 +287,10 @@ Linear is read-only for this reviewer. The coordinator records all Linear change
         labels.includes("Symphony mode/Direct") || labels.includes("Direct");
       const { model, reasoning } = route.implementation;
       input.direct = direct;
+      if (!pending) {
+        job.awaitingWorkerProof = route.provider === "antigravity" && !direct;
+        if (job.awaitingWorkerProof) this.store.save(job);
+      }
       if (route.provider === "codex") {
         input.config = {
           "agents.enabled": true,
@@ -293,6 +298,8 @@ Linear is read-only for this reviewer. The coordinator records all Linear change
           "agents.default_subagent_reasoning_effort": reasoning,
         };
       } else {
+        if (!direct)
+          input.prompt += `\nDelegated handoff override. Keep the issue in the configured In Progress state while delivering. Do not change it to In Review yourself. After all PR handoff requirements pass, end your final response with ${requestReview} on its own line. The coordinator moves the ticket to review after verifying worker evidence. Omit that line for unfinished or blocked work.`;
         input.developerInstructions = [
           input.developerInstructions,
           direct
@@ -1209,7 +1216,11 @@ Linear is read-only for this reviewer. The coordinator records all Linear change
       this.sync({
         issueId: j.issueId,
         state: r.states.blocked,
-        fromStates: review ? [queue] : [queue, r.states.in_progress],
+        fromStates: review
+          ? [queue]
+          : j.awaitingWorkerProof
+            ? [queue, r.states.in_progress, r.states.review]
+            : [queue, r.states.in_progress],
         addLabels:
           kind === "human-input"
             ? [this.config.linear.needs_human_label]
@@ -1431,6 +1442,37 @@ Linear is read-only for this reviewer. The coordinator records all Linear change
           const pr = await git.findPr(j.workspace.branch);
           if (pr && pr.branch === j.workspace.branch && pr.base === r.branch)
             j.prNumber = pr.number;
+          if (
+            j.awaitingWorkerProof &&
+            latest.state === r.states.in_progress &&
+            !this.skipIssue(latest) &&
+            response.text?.trim().split(/\r?\n/).at(-1) === requestReview
+          ) {
+            if (
+              !pr ||
+              pr.branch !== j.workspace.branch ||
+              pr.base !== r.branch ||
+              pr.state !== "OPEN" ||
+              pr.draft ||
+              !prChecksReady(pr)
+            )
+              throw new JobFailure(
+                "Delegated delivery requires an open, verified PR on the ticket branch",
+              );
+            j.awaitingWorkerProof = false;
+            j.status = "done";
+            j.summary = response.text;
+            j.transientRetryAt = undefined;
+            this.saveAgentResult(j, () =>
+              this.sync({
+                issueId: issue.id,
+                fromStates: [r.states.in_progress],
+                state: r.states.review,
+              }),
+            );
+            return;
+          }
+          j.awaitingWorkerProof = false;
           j.summary = response.text;
           j.fingerprint = latest.updatedAt;
           j.transientRetryAt = undefined;
@@ -1509,6 +1551,17 @@ Linear is read-only for this reviewer. The coordinator records all Linear change
               this.hasNodeOperation(execution, "run"))))
       )
         continue;
+      // A Lead may have written Linear before the CLI failed or the launcher
+      // crashed. Only a verified completion can admit this delegated delivery.
+      if (!pending && execution?.awaitingWorkerProof) {
+        this.sync({
+          issueId: issue.id,
+          fromStates: [r.states.review],
+          state: r.states.blocked,
+          comment: `The delegated Lead did not complete worker verification. Return the ticket to ${r.states.todo} to resume the Lead before independent review.`,
+        });
+        continue;
+      }
       const own = issue.prUrls
         .map((u) =>
           u.match(
