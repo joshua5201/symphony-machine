@@ -1,0 +1,1 @@
+Trace flags, optional fields and transitions to a reachable combination forbidden by the contract, such as success without a required result. Check constructors, validation and persisted data before proposing a model change.

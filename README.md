@@ -111,6 +111,16 @@ npm start -- retry --issue TEAM-123 --config symphony.yaml
 
 The dashboard binds to loopback by default. Anyone who can reach it can read its contents and pause/resume work; it has no login. See [remote access](docs/operations.md#dashboard-access) before changing the bind address.
 
+## Editing runner prompts
+
+Edit the Markdown in [agents/prompts](agents/prompts) in the checkout running Symphony. Each new dispatch, including a resumed turn, reads the files again. No rebuild, restart or agent installation is needed. Edits leave already prepared prompts and running turns unchanged.
+
+- Lead uses `execution-instructions.md` and `execution.md`. Review, merge planning and maintenance share `common.md` and each adds its own stage template.
+- Review and maintenance select a first or incremental template. Each maintenance direction has a file under `maintenance/`.
+- The master prepares stage prompts and Antigravity handoff, GitHub and mode instructions. The host launching Antigravity reads `linear.md`, `planning.md`, `review.md`, `skill.md` and `swarm.md` under `antigravity/` as applicable. Update those files on the worker for remote runs.
+
+Treat these files as trusted instructions. Keep the existing `{{name}}` placeholders in each file. Values are inserted literally once. A missing or empty file, unknown variable or omitted required placeholder fails that dispatch. Keep workflow policy in [WORKFLOW.md](agents/workflows/WORKFLOW.md).
+
 ## Further reading
 
 - [Operations](docs/operations.md): installation, tuning, dashboard access, troubleshooting, and recovery.

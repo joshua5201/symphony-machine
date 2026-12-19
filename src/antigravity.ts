@@ -1,3 +1,4 @@
+import { renderPrompt } from "./prompts.js";
 import {
   AgyOwner,
   agyLaunchAuthorization,
@@ -433,18 +434,18 @@ export class AntigravityRunner {
 
     const prompt = [
       implementationModel
-        ? `Use the swarm tool with exactly one worker named ${implementationWorker} and the explicit model ID ${implementationModel}. This model ID includes the configured reasoning effort. On resume, inspect swarm status and the board, then reuse the matching worker and its existing evidence where applicable. Delegate implementation to that worker. In its brief, require it to post a message starting with ${implementationComplete} once the implementation work is complete, followed by its evidence. End the current turn after assigning the work so that the worker's board post can wake you in headless mode. Use read_board to verify the worker's completion and swarm action status to verify its actual model before handoff. Repeat both checks on resume. If the worker reports a blocker or the requested model is unavailable, stop the handoff and report the issue. Carry out the normal Lead verification and handoff yourself after the worker completes.`
+        ? renderPrompt("antigravity/swarm", {
+            implementationWorker,
+            implementationModel,
+            implementationComplete,
+          })
         : undefined,
       input.developerInstructions,
-      planning
-        ? "Use the project checkout for read-only context and GitHub for current pull request diffs. This stage runs from a temporary working directory."
-        : undefined,
-      `Use the configured official Linear MCP server named ${this.linearServer}. For lazy-loaded tools, use call_mcp_tool with that ServerName and the documented ToolName and Arguments. If an MCP response points to a saved output file, read it before acting. Follow the supplied workflow and permission boundaries.`,
-      reviewing
-        ? "Use Linear for read-only context. Publish the review through GitHub. For a COMMENT review use gh pr review --comment with the pull request argument after --comment."
-        : undefined,
-      ...(input.skills?.map(
-        ({ name, path }) => `Read and apply the ${name} skill at ${path}.`,
+      planning ? renderPrompt("antigravity/planning") : undefined,
+      renderPrompt("antigravity/linear", { linearServer: this.linearServer }),
+      reviewing ? renderPrompt("antigravity/review") : undefined,
+      ...(input.skills?.map(({ name, path }) =>
+        renderPrompt("antigravity/skill", { name, path }),
       ) ?? []),
       input.prompt,
     ]

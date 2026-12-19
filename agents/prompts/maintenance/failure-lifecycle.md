@@ -1,0 +1,1 @@
+Trace retries, lost acknowledgements, interruption and concurrent check-then-act operations. Identify duplicate effects, inconsistent progress or unsafe cleanup. Verify transaction boundaries, idempotency guarantees and ownership on cancellation before proposing a fix.

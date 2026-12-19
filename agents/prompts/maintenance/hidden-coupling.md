@@ -1,0 +1,1 @@
+Trace callers that depend on undocumented initialization order or mutations in another module. Show a supported path that breaks the assumption. Preserve sequencing guaranteed by the interface or framework.

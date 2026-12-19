@@ -1,0 +1,1 @@
+Last successfully inspected commit for THIS direction: {{from}}. Start with git diff {{from}} {{to}} and the intervening history. Inspect changed code and follow relevant callers, dependencies and requirements as needed; do not restart an unrelated whole-repository audit.

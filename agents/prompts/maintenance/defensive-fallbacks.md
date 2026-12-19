@@ -1,0 +1,1 @@
+Investigate swallowed failures, errors converted into success or empty results, and redundant defenses. Preserve intentional recovery, boundary validation and operational safeguards; establish the actual failure behavior before proposing removal.
