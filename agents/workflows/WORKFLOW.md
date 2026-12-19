@@ -72,7 +72,7 @@ Runner 的 headless session 使用 launcher 指定的官方 Linear MCP 取代 De
 
 模型是預設，不是角色限制。由低到高套用：共用預設 → project override → Linear ticket label → 本次 prompt／人類明確指示；只覆蓋指定欄位。Evaluation 指定是有效 override，不需再核准同一選擇。派工時傳入實際解析後的 model／reasoning；組合不受工具支援時回報，不默默換回預設。
 
-手動 Antigravity 使用該平台的角色預設。Intake／Lead 沿用人類選定的 session，Implementation 依使用者的 Gemini 派工設定。Code Reviewer 預設使用 `inherit`，沿用目前 Execute session 的模型與推理深度，以全新 context 審查。若本次明確指定 Reviewer 設定，依該指示派工。Runner 的角色設定依 launcher。
+手動 Antigravity 使用該平台的角色預設。Intake／Lead 沿用人類選定的 session，Implementation 依使用者的 Gemini 派工設定。Code Reviewer 預設使用 `inherit`，沿用目前 Execute session 的模型與推理深度，以全新 context 審查。若本次明確指定 Reviewer 設定，依該指示派工。Runner 的角色設定依 launcher。每個 project 可分別設定 Lead、Review 與 Merge 規劃的工具、模型及推理深度。Implementation 沿用 Lead 平台，delegated 時依派工設定選模型及推理深度；Antigravity Lead 透過 swarm 派工並核對實際設定，無法採用時回報。既有 session 沿用原工具與執行主機。
 
 Linear ticket 可用下列互斥 label groups 保存 task override；每組都可省略，只在需要覆蓋繼承值時套用：
 
@@ -322,4 +322,4 @@ CI repair 在核准範圍內自行診斷、修復及驗證。環境問題修復�
 
 恢復時先讀最新 Linear state、workpad 與 PR feedback，再核對工作樹／commit；保留已完成工作，不把舊 plan 覆蓋人類新決定。原 session 不在時也應能從這些資訊接續。手動 Execute 進 In Review 時，由仍在執行的 Lead 完成上述審查交接。手動 session 中斷、或已因人類 gate／外部阻礙結束後，需要繼續 agent 工作時由人類再次觸發；結束後沒有背景監看。Runner session 由既有 polling 與恢復機制接手。
 
-Runner 遇到可辨識的暫時性 Codex 錯誤時，等該階段的一個輪詢間隔後用同一 session 重試一次。單票執行或審查失敗需要介入時，runner 依 Linear contract 交接到 Blocked。共用登入失效時，runner 暫停受影響範圍的派工並保留 Linear 狀態；登入後用 Resume 接回。原 session 無法載入時，在交接中提示 `new-session`，由人類指定換 thread。
+Runner 遇到可辨識的暫時性 Codex 或 Antigravity 錯誤時，等該階段的一個輪詢間隔後用同一 session 重試一次。單票執行或審查失敗需要介入時，runner 依 Linear contract 交接到 Blocked。共用登入失效時，runner 暫停受影響範圍的派工並保留 Linear 狀態；登入後用 Resume 接回。原 session 無法載入時，在交接中提示 `new-session`，由人類指定換 thread。

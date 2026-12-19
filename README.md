@@ -1,6 +1,6 @@
 # Symphony Machine
 
-A personal Linear → Codex → GitHub workflow runner. You approve ticket scope and handle human decisions; the runner implements code changes in isolated worktrees, arranges independent review, and merges eligible PRs. It runs in your terminal and includes a local dashboard, CI repair, and periodic maintenance.
+A personal Linear → GitHub workflow runner with Codex and optional Antigravity stages. You approve ticket scope and handle human decisions; the runner implements code changes in isolated worktrees, arranges independent review, and merges eligible PRs. It runs in your terminal and includes a local dashboard, CI repair, and periodic maintenance.
 
 For the orchestration idea behind this project, see [OpenAI's introduction to Symphony](https://openai.com/index/open-source-codex-orchestration-symphony/).
 
@@ -43,6 +43,7 @@ Edit the gitignored `symphony.yaml`, using the [annotated example](symphony.exam
 
 - Set `repositories[].path`, `github`, `branch` (`main` or `master`), and `remote` to match your local checkout and GitHub repository.
 - Set `team` and `project` to the Linear team/project IDs. Each project maps to one repository. Multiple projects may share a repository and target branch. Optional static node assignments route each project’s Lead, review and merge stages. See [static runner nodes](docs/operations.md#static-runner-nodes).
+- To run a stage with Antigravity, configure [per-project agents](docs/operations.md#antigravity-stages) on the master and authorize the CLI on the assigned host. Unconfigured stages keep using Codex.
 - Map `states` to your team's existing states, including `Ready to merge`, and create the `needs-human`, `no-auto-pickup`, and `new-session` labels if missing. See the [Linear interface contract](agents/workflows/LINEAR-CONTRACT.md#statuses) for their meanings.
 - Set `required_workflows` to your target-branch CI workflow names or file paths.
 - Configure the Linear–GitHub integration to move linked issues to Done after merge. Symphony does not set Done itself.

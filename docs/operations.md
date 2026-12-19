@@ -15,7 +15,37 @@ node scripts/install-agent-assets.mjs /path/to/home
 
 On Windows, skill directories use junctions and Markdown files use symbolic links. Enable Developer Mode or run with symbolic-link privileges for those files. Installed links follow this checkout's contents, including branch changes. Start a fresh agent session to discover newly installed skills; the installer does not configure Codex, logins, plugins, or services.
 
-### Migrating a linked .agents directory
+### Antigravity stages
+
+The default for Lead, independent review and merge planning is Codex. Set `agents` under one entry in `repositories` to switch individual stages. For example, this keeps Lead, Implementation and merge planning on Codex and assigns review to Neon High.
+
+```yaml
+    agents:
+      review:
+        provider: antigravity
+        model: gemini-4-neon-high
+        reasoning: high
+```
+
+- `lead`, `review` and `merge` can each select a provider, model and reasoning effort. Merge planning defaults to the global Codex review settings. Projects sharing a GitHub target must agree on the merge node and resolved planner settings. The coordinator still owns actual merges and cleanup.
+- `implementation` uses the Lead provider. Set its model and reasoning separately for delegated tickets. Codex defaults to the global Implementation settings. Antigravity defaults to the project's Lead settings and receives explicit swarm instructions. Direct tickets skip delegation. Lead and Implementation ticket labels override the corresponding fields. If a model slug encodes effort, keep the two consistent. There is no independent `speed` field.
+- Stage selection is independent of `nodes`. Run setup on each assigned host under the account running the master or worker. The worker uses its own optional top-level `antigravity.command` and `antigravity.linear_mcp_server`. Update workers before routing tasks to them. Maintenance and the existing Codex startup checks still require Codex.
+
+Install the [official Antigravity CLI](https://antigravity.google/docs/getting-started/) (tested with 1.6.1). Set `antigravity.command` to the absolute executable path if `agy` is outside the runner's PATH. Check the existing login and available model slugs on that host.
+
+```sh
+agy login --status
+agy models
+agy mcp list
+```
+
+For an SSH login, use `agy login --no-browser` if necessary. If the official Linear server is missing, run `agy mcp add linear https://mcp.linear.app/mcp`. Start `agy` from the project, open `/mcp`, select the server and choose **Authenticate** with the arrow keys. Complete OAuth in that terminal. Confirm the server shows **Authed**. Keep authorization codes and login stores private. The controller and Codex retain their own Linear sessions. The master's `doctor` checks the local Google login and probes Auto for local stages with a CLI-only command. Verify Linear access separately.
+
+Selecting Antigravity sends that stage's task context and relevant repository and tool data to Google. The runner launches the official CLI in Auto mode with the terminal sandbox and per-run permissions. Reviewers read Linear, post their conclusions to GitHub and return a structured decision to the master for Linear handoff. Lead and merge planning may also update Linear within the workflow. Auto requires a working [terminal sandbox](https://antigravity.google/docs/sandbox/?tab=cli). If the CLI warns that Auto is unavailable and falls back to its default mode, the runner stops before submitting the task. On Linux, check whether AppArmor permits the CLI to use user namespaces. Auto can still deny an operation. Check the saved session and assigned host's permissions before requeuing a blocked task. Do not enable global tool bypass or trust the whole home directory.
+
+Changing stage settings requires an operator restart. Existing conversations retain their original provider, defaults and host, including pre-upgrade Codex threads. To apply new routing to an existing ticket, request `new-session` when requeuing it. To roll back routing for new work, remove the override. Keep the original executable and login available while sessions are still in use. An Antigravity sign-in failure pauses the affected project. Restore the Google or Linear login on the assigned host and use project Resume. Remote workers verify the login on the next turn.
+
+## Migrating a linked .agents directory
 
 If `~/.agents` or its `skills`/`workflows` parent is a whole-directory link (for example, into dotfiles), inspect the target and preserve unrelated assets before replacing the link with a real directory. Then rerun the installer. It refuses linked parents to avoid writing into another repository. Dotfiles is not a Symphony dependency.
 
@@ -83,7 +113,7 @@ Each project has a tab. Columns reflect Linear state separately from agent activ
 
 The visible browser normally refreshes local state every 30 seconds. The runner fetches Linear snapshots at `polling.dashboard_seconds` for unpaused repositories. During a global or repository pause, the dashboard displays the last successful in-memory snapshot when available. Resuming makes the repository eligible for a refresh on the next runner tick, subject to any active backoff. A failed snapshot retains the last successful data with a stale indicator.
 
-Expand a ticket's session section to copy its `codex resume` command. Copying does not run it or interrupt an agent. Check agent status before taking over: do not drive an active thread from two clients. Plain LAN HTTP may require copying selected text manually instead of using the clipboard button.
+Expand a ticket's session section to copy the provider-specific resume command. Run it on the indicated host. Copying does not run it or interrupt an agent. Check agent status before taking over: do not drive an active thread from two clients. Plain LAN HTTP may require copying selected text manually instead of using the clipboard button.
 
 ## Troubleshooting and recovery
 
@@ -99,7 +129,7 @@ Run `npm start -- doctor --config symphony.yaml` after setup or connection chang
 | A dependency remains waiting       | Check its Linear state and linked PR targets. Historical/superseded PR links can hold it; clarify obsolete links rather than guessing which PR counts.            |
 | Cleanup keeps a worktree           | Check for active agents, dirty files, or local commits not contained in the merged PR. Resolve retained work before expecting cleanup.                            |
 
-An execution or independent review failure that requires intervention moves the issue to Blocked with a recovery comment. An identified transient Codex failure gets one retry after the relevant polling interval. Once resolved, put execution work back in Todo or review-only work in In Review. `status` shows saved jobs and `retry --issue TEAM-123` can also requeue a failed job.
+An execution or independent review failure that requires intervention moves the issue to Blocked with a recovery comment. An identified transient agent failure gets one retry after the relevant polling interval. Once resolved, put execution work back in Todo or review-only work in In Review. `status` shows saved jobs and `retry --issue TEAM-123` can also requeue a failed job.
 
 The next eligible attempt resumes the recorded thread. If you want a fresh conversation or the saved thread is unavailable, apply `new-session` before requeuing. The runner removes the label after recording the new thread, and continues from the current worktree, branch and PR. Control labels, dependencies and review checks still determine eligibility.
 
@@ -174,6 +204,6 @@ repositories:
 
 Install the agent assets, configure the node's own Codex, agent Linear MCP, git and gh credentials, and start `npm start -- worker --config worker.yaml` in the foreground or tmux. Keep both private configuration files outside version control. The opaque key authenticates that node on each request. Use this listener only on the trusted LAN or an encrypted private network. Plain HTTP carries the credential in transit. Changing slugs, keys or routing requires an operator-initiated restart.
 
-The master owns Linear polling, dispatch, merge order, SQLite and dashboard controls. The worker initiates connections and keeps its checkout, Codex sessions and pending turn results locally. If disconnected, it can finish its current turn and deliver the result after reconnection. Stage assignments are static. An offline node's work waits for it. Keep the worker data directory with the checkout and Codex sessions. The local journal identifies which commands this installation accepted. Replacing it allows new work under the same slug and key, but outstanding results from the old installation require its journal. Existing worktrees and sessions stay pinned to their original node. Drain outstanding merges before removing a project mapping. For a worker credential failure, restore that service login on the affected node and restart the worker if its Codex process exited.
+The master owns Linear polling, dispatch, merge order, SQLite and dashboard controls. The worker initiates connections and keeps its checkout, agent sessions and pending turn results locally. If disconnected, it can finish its current turn and deliver the result after reconnection. Stage assignments are static. An offline node's work waits for it. Keep the worker data directory with the checkout and Codex sessions. The local journal identifies which commands this installation accepted. Replacing it allows new work under the same slug and key, but outstanding results from the old installation require its journal. Existing worktrees and sessions stay pinned to their original node. Drain outstanding merges before removing a project mapping. For a worker credential failure, restore that service login on the affected node and restart the worker if its Codex process exited.
 
 For the later master cutover, first let the old Mac master finish the Todo backlog and drain active turns and merge observations. Stop that master before enabling pickup on another host. Keep the stopped installation and its data directory available for rollback. Moving a live SQLite database or resuming a Mac-local Codex thread on Linux is outside this switch. Configure and authorize the Linux checkout and test its configuration with `doctor` before starting pickup.

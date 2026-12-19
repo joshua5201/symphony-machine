@@ -1,0 +1,385 @@
+import assert from "node:assert/strict";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test, type TestContext } from "node:test";
+import { AntigravityRunner } from "../src/antigravity.js";
+import type { RunInput } from "../src/codex.js";
+import { SharedAuthError } from "../src/recovery.js";
+
+const structured = {
+  decision: "ready_to_merge",
+  summary: "Reviewed current head",
+  prNumber: 65,
+  issueIds: null,
+};
+
+async function fixture(
+  t: TestContext,
+  options: {
+    init?: false | Record<string, unknown>;
+    events?: Record<string, unknown>[];
+    result?: false | Record<string, unknown>;
+    stderr?: string;
+    code?: number;
+    loginCode?: number;
+    preflightStderr?: string;
+    preflightCode?: number;
+    wait?: boolean;
+  } = {},
+) {
+  const cwd = await mkdtemp(join(tmpdir(), "symphony-agy-test-"));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  const command = join(cwd, "agy.mjs");
+  const invocations = join(cwd, "arguments.ndjson");
+  await writeFile(
+    command,
+    `#!/usr/bin/env node
+import { appendFileSync } from "node:fs";
+const options = ${JSON.stringify(options)};
+const args = process.argv.slice(2);
+appendFileSync(${JSON.stringify(invocations)}, JSON.stringify({ args, cwd: process.cwd() }) + "\\n");
+if (args[0] === "login") {
+  process.stderr.write("Synthetic account diagnostics are private\\n");
+  process.exitCode = options.loginCode ?? 0;
+} else if (args.includes("--print=/model")) {
+  if (options.preflightStderr) process.stderr.write(options.preflightStderr + "\\n");
+  process.stdout.write(JSON.stringify({ status: "SUCCESS", num_turns: 0 }));
+  process.exitCode = options.preflightCode ?? 0;
+} else {
+  const resumedAt = args.indexOf("--conversation");
+  const id = resumedAt >= 0 ? args[resumedAt + 1] : "new-turn";
+  const send = (event) => process.stdout.write(JSON.stringify(event) + "\\n");
+  if (options.wait) {
+    const waiting = setInterval(() => {}, 500);
+    process.on("SIGINT", () => setTimeout(() => clearInterval(waiting), 20));
+  }
+  if (options.init !== false) send({ event: "init", conversation_id: id, init: { tools: ["call_mcp_tool"], permission_mode: "request-review" }, ...options.init });
+  for (const event of options.events ?? []) send(event);
+  if (options.stderr) process.stderr.write(options.stderr + "\\n");
+  if (!options.wait && options.result !== false) send({
+    event: "result",
+    result: { conversation_id: id, status: "SUCCESS", structured_output: ${JSON.stringify(structured)}, ...options.result },
+  });
+  process.exitCode = options.code ?? 0;
+}
+`,
+    { mode: 0o700 },
+  );
+  const input: RunInput = {
+    cwd,
+    prompt: "Run DEV-123; $(ordinary ticket text)",
+    model: "gemini-4-neon-high",
+    reasoning: "high",
+  };
+  const runner = new AntigravityRunner(command, "official-linear");
+  const calls = async (): Promise<{ args: string[]; cwd: string }[]> =>
+    (await readFile(invocations, "utf8"))
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line));
+  return { input, runner, calls };
+}
+
+test("pins the configured agy model, effort, workspace, conversation and invocation permissions", async (t) => {
+  const { input, runner, calls } = await fixture(t, {
+    events: [
+      {
+        event: "step_update",
+        step_update: {
+          step_type: "tool",
+          state: "DONE",
+          tool_name: "call_mcp_tool",
+          tool_info: {
+            parameters: {
+              ServerName: "official-linear",
+              ToolName: "save_issue",
+            },
+          },
+        },
+      },
+    ],
+  });
+  const ids: string[] = [];
+  const response = await runner.run({
+    ...input,
+    writableRoots: [input.cwd, "owned-worktree", "./owned-worktree"],
+    threadId: "saved-conversation",
+    developerInstructions: "Follow the workpad",
+    skills: [{ name: "symphony-execute", path: "/skills/SKILL.md" }],
+    onThread: (id) => ids.push(id),
+  });
+  assert.deepEqual(response, {
+    threadId: "saved-conversation",
+    outcome: "completed",
+    result: {
+      decision: "ready_to_merge",
+      summary: "Reviewed current head",
+      prNumber: 65,
+    },
+  });
+  assert.deepEqual(ids, ["saved-conversation"]);
+  const [probe, { args, cwd }] = await calls();
+  assert.ok(probe.args.includes("--print=/model"));
+  const after = (option: string) => args[args.indexOf(option) + 1];
+  assert.equal(cwd, input.cwd);
+  assert.equal(after("--model"), "gemini-4-neon-high");
+  assert.equal(after("--effort"), "high");
+  assert.equal(after("--output-format"), "stream-json");
+  assert.equal(after("--mode"), "auto");
+  assert.equal(after("--conversation"), "saved-conversation");
+  assert.equal(after("--add-dir"), join(cwd, "owned-worktree"));
+  assert.equal(args.filter((arg) => arg === "--add-dir").length, 1);
+  assert.ok(args.includes("--sandbox"));
+  assert.ok(args.includes("--no-server"));
+  assert.ok(!args.includes("--continue"));
+  assert.ok(!args.includes("--dangerously-skip-permissions"));
+  const schema = JSON.parse(after("--json-schema"));
+  assert.ok(schema.required.includes("decision"));
+  const permissions: string[] = JSON.parse(after("--settings")).permissions
+    .allow;
+  for (const tool of ["get_issue", "save_comment", "save_issue"])
+    assert.ok(permissions.includes(`mcp(official-linear/${tool})`));
+  assert.ok(!permissions.some((permission) => permission.includes("*")));
+  const prompt = args.find((arg) => arg.startsWith("--print="));
+  assert.ok(prompt?.includes(input.prompt));
+  assert.ok(prompt?.includes("Follow the workpad"));
+  assert.ok(prompt?.includes("call_mcp_tool"));
+  assert.ok(prompt?.includes("/skills/SKILL.md"));
+});
+
+test("checks the delegated model separately and skips that check in Direct mode", async (t) => {
+  const { input, runner, calls } = await fixture(t);
+  const implementation = { model: "gemini-4-hydrogen-low", reasoning: "low" };
+  assert.equal(
+    (await runner.run({ ...input, implementation })).outcome,
+    "completed",
+  );
+  assert.equal(
+    (await runner.run({ ...input, implementation, direct: true })).outcome,
+    "completed",
+  );
+  const probes = (await calls()).filter(({ args }) =>
+    args.includes("--print=/model"),
+  );
+  assert.deepEqual(
+    probes.map(({ args }) => args[args.indexOf("--model") + 1]),
+    [input.model, implementation.model, input.model],
+  );
+});
+
+test("gives the reviewer read-only Linear access and a GitHub COMMENT review command", async (t) => {
+  const { input, runner, calls } = await fixture(t);
+  assert.equal(
+    (await runner.run({ ...input, role: "review" })).outcome,
+    "completed",
+  );
+  const [, { args }] = await calls();
+  const { allow, deny }: { allow: string[]; deny: string[] } = JSON.parse(
+    args[args.indexOf("--settings") + 1],
+  ).permissions;
+  assert.ok(allow.includes("mcp(official-linear/get_issue)"));
+  assert.ok(allow.includes("command(gh pr review --comment)"));
+  for (const tool of [
+    "save_issue",
+    "save_comment",
+    "delete_comment",
+    "update_issue",
+  ]) {
+    assert.ok(!allow.includes(`mcp(official-linear/${tool})`));
+    assert.ok(deny.includes(`mcp(official-linear/${tool})`));
+  }
+});
+
+test("captures new conversation IDs and cleans secrets from Lead text", async (t) => {
+  const { input, runner, calls } = await fixture(t, {
+    result: {
+      response: "Handoff with Bearer fake-token and client_secret=fake-secret",
+    },
+  });
+  const result = await runner.run({ ...input, outputFormat: "text" });
+  assert.deepEqual(result, {
+    threadId: "new-turn",
+    outcome: "completed",
+    text: "Handoff with Bearer [redacted] and client_secret=[redacted]",
+  });
+  const [, { args }] = await calls();
+  assert.ok(!args.includes("--json-schema"));
+  assert.ok(!args.includes("--conversation"));
+});
+
+test("requires both process success and a current, validated terminal result", async (t) => {
+  for (const options of [
+    { code: 2 },
+    { result: false as const },
+    { result: { status: "ERROR", error: "Private output token: fake-token" } },
+    {
+      result: { structured_output: null, response: JSON.stringify(structured) },
+    },
+    {
+      result: {
+        structured_output: { ...structured, decision: ["ready_to_merge"] },
+      },
+    },
+    { result: { structured_output: { ...structured, prNumber: 0 } } },
+    { result: { conversation_id: "unrelated-conversation" } },
+    { result: { finished_reason: "print_timeout" } },
+    { init: false as const },
+    {
+      stderr:
+        "warning: --mode auto is not available for this account; continuing in the default mode.",
+    },
+    { init: { init: { permission_mode: "always-proceed" } } },
+  ]) {
+    const { input, runner } = await fixture(t, options);
+    const response = await runner.run(input);
+    assert.equal(response.outcome, "failed", response.error);
+    assert.equal(response.result, undefined);
+    assert.doesNotMatch(JSON.stringify(response), /fake-token/);
+  }
+});
+
+test("blocks on denied actions even if agy reports success and returns a result", async (t) => {
+  for (const options of [
+    {
+      result: {
+        denied_actions: [{ action: "mcp", display_name: "CallMcpTool" }],
+      },
+    },
+    { stderr: "jetski: a tool was auto-denied. Details: fake-token" },
+    {
+      events: [
+        {
+          event: "step_update",
+          step_update: {
+            step_type: "tool",
+            state: "ERROR",
+            tool_name: "call_mcp_tool",
+            tool_info: {
+              parameters: {
+                ServerName: "official-linear",
+                ToolName: "save_issue",
+              },
+              output: "permission check failed for mcp (fake-token)",
+            },
+          },
+        },
+      ],
+    },
+  ]) {
+    const { input, runner } = await fixture(t, options);
+    const response = await runner.run(input);
+    assert.equal(response.outcome, "blocked");
+    assert.equal(response.result, undefined);
+    assert.doesNotMatch(JSON.stringify(response), /fake-token/);
+  }
+});
+
+test("classifies sign-in, temporary API errors, missing conversations and launch errors", async (t) => {
+  for (const [error, failure] of [
+    ["Authentication required. Bearer fake-token", "auth"],
+    ["HTTP 503: fake-token", "transient"],
+    ["Conversation old-conversation not found. fake-token", "missing-thread"],
+    ["invalid model selection: fake-token", undefined],
+  ] as const) {
+    const { input, runner } = await fixture(t, {
+      init: false,
+      code: 1,
+      loginCode: 1,
+      result: { status: "ERROR", error, conversation_id: "" },
+    });
+    const response = await runner.run({
+      ...input,
+      threadId: "old-conversation",
+    });
+    assert.equal(response.outcome, "failed");
+    assert.equal(response.threadId, "old-conversation");
+    assert.equal(response.failure, failure);
+    assert.doesNotMatch(JSON.stringify(response), /fake-token/);
+    await assert.rejects(
+      runner.checkAuth(),
+      (error) =>
+        error instanceof SharedAuthError && error.service === "Antigravity",
+    );
+  }
+
+  const { input, runner, calls } = await fixture(t);
+  await runner.checkAuth();
+  assert.deepEqual((await calls())[0].args, ["login", "--status"]);
+  const missing = new AntigravityRunner(
+    join(input.cwd, "missing-agy"),
+    "official-linear",
+  );
+  assert.match((await missing.run(input)).error ?? "", /Could not start/);
+  await assert.rejects(missing.checkAuth(), /Could not check Antigravity/);
+});
+
+test("fails before submitting task context if Auto or Antigravity sign-in is unavailable", async (t) => {
+  const fallback = await fixture(t, {
+    preflightStderr:
+      "warning: --mode auto is not available: AppArmor restricts unprivileged user namespaces; continuing in the default mode.",
+  });
+  const unavailable = await fallback.runner.run(fallback.input);
+  assert.equal(unavailable.outcome, "failed");
+  assert.match(unavailable.error ?? "", /Auto mode is unavailable/);
+  assert.equal((await fallback.calls()).length, 1);
+  assert.ok(
+    !(await fallback.calls())[0].args.join(" ").includes(fallback.input.prompt),
+  );
+
+  const signedOut = await fixture(t, {
+    preflightCode: 1,
+    preflightStderr:
+      "Authentication required. Private OAuth details: fake-token",
+  });
+  assert.equal((await signedOut.runner.run(signedOut.input)).failure, "auth");
+  assert.equal((await signedOut.calls()).length, 1);
+});
+
+test("a resume cannot substitute a different conversation", async (t) => {
+  const { runner, input } = await fixture(t, {
+    init: { conversation_id: "new-conversation" },
+  });
+  const response = await runner.run({
+    ...input,
+    threadId: "saved-conversation",
+    onThread: () => assert.fail("Unexpected conversation became active"),
+  });
+  assert.equal(response.outcome, "failed");
+  assert.equal(response.threadId, "saved-conversation");
+  assert.match(response.error ?? "", /requested conversation/);
+});
+
+test(
+  "abort keeps the conversation ID and waits for the owned process to exit",
+  { timeout: 5_000 },
+  async (t) => {
+    const { runner, input, calls } = await fixture(t, { wait: true });
+    const controller = new AbortController();
+    let markStarted!: (id: string) => void;
+    const started = new Promise<string>((done) => {
+      markStarted = done;
+    });
+    const pending = runner.run({
+      ...input,
+      threadId: "saved-conversation",
+      onThread: markStarted,
+      signal: controller.signal,
+    });
+    assert.equal(await Promise.race([started, pending]), "saved-conversation");
+    const duplicate = await runner.run({
+      ...input,
+      threadId: "saved-conversation",
+    });
+    assert.match(duplicate.error ?? "", /already active/);
+    controller.abort();
+    assert.deepEqual(await pending, {
+      threadId: "saved-conversation",
+      outcome: "interrupted",
+      error: "Run was aborted",
+    });
+    const skipped = await runner.run({ ...input, signal: controller.signal });
+    assert.equal(skipped.outcome, "interrupted");
+    assert.equal((await calls()).length, 2);
+  },
+);

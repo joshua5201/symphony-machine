@@ -447,7 +447,8 @@ export const dashboardPage: string = String.raw`<!doctype html>
       view.role.hidden = !active || ticket.role == null;
       setText(view.state, 'Linear · ' + (ticket.state || '未知'));
       const agentLabel = ticket.agentStatus === 'waiting' ? '等待' : statusLabels[ticket.agentStatus] || '無紀錄';
-      setText(view.agentStatus, 'Agent · ' + agentLabel);
+      const provider = ticket.provider === 'antigravity' ? 'Antigravity' : ticket.provider === 'codex' ? 'Codex' : 'Agent';
+      setText(view.agentStatus, provider + ' · ' + agentLabel);
       view.agentStatus.dataset.status = ticket.agentStatus || '';
       view.humanReview.hidden = !ticket.needsHumanReview;
       setText(view.noAutoPickup, ticket.noAutoPickupLabel);

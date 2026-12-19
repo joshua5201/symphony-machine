@@ -12,10 +12,16 @@ import {
 import { resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { execFileSync } from "node:child_process";
-import { loadConfig, gitConfig, loadWorkerConfig } from "./config.js";
+import {
+  loadConfig,
+  gitConfig,
+  loadWorkerConfig,
+  stageRoute,
+} from "./config.js";
 import { GitHub } from "./github.js";
 import { Store, type AuthHold } from "./store.js";
 import { LinearClient } from "./linear.js";
+import { AntigravityRunner } from "./antigravity.js";
 import { CodexRunner } from "./codex.js";
 import { Machine } from "./machine.js";
 import { executionSkill } from "./prompts.js";
@@ -108,6 +114,11 @@ async function work(file: string) {
       },
       masterUrl: c.master_url,
       resumeCommand: c.codex.command,
+      antigravityCommand: c.antigravity?.command ?? "agy",
+      antigravity: new AntigravityRunner(
+        c.antigravity?.command ?? "agy",
+        c.antigravity?.linear_mcp_server ?? "linear",
+      ),
       nodeId: c.slug,
       token: c.key,
       dataDir: c.data_dir,
@@ -337,7 +348,31 @@ async function main() {
     }
     begin("codex_mcp_check", { server: config.codex.linear_mcp_server });
     await checkAgent(runner, config.codex.linear_mcp_server);
+    const agy = new AntigravityRunner(
+      config.antigravity?.command ?? "agy",
+      config.antigravity?.linear_mcp_server ?? "linear",
+    );
     if (command === "doctor") {
+      const local = config.master?.slug ?? "local";
+      let checkedLogin = false;
+      for (const repo of config.repositories) {
+        for (const stage of ["lead", "review", "merge"] as const) {
+          if ((repo.nodes?.[stage] ?? local) !== local) continue;
+          const route = stageRoute(config, repo, stage);
+          if (route.provider !== "antigravity") continue;
+          if (!checkedLogin) {
+            begin("antigravity_login_check");
+            await agy.checkAuth();
+            checkedLogin = true;
+          }
+          begin("antigravity_auto_check", { repo: repo.id, stage });
+          await agy.checkAuto(repo.path, route.model, route.reasoning);
+        }
+      }
+      if (checkedLogin)
+        console.log(
+          "Local Antigravity login and Auto mode verified. Check Linear authorization in agy /mcp separately.",
+        );
       console.log(
         "Ready: configured GitHub workflows verified, Todo/review/ready-to-merge issues parsed, Codex ChatGPT OAuth active, controller Linear MCP and Codex Linear MCP connected. No agent turn or repository mutation was started.",
       );
@@ -370,6 +405,7 @@ async function main() {
       log,
       undefined,
       transport,
+      agy,
     );
     machine.recover();
     process.on("SIGINT", onSignal);

@@ -30,6 +30,11 @@ codex:
   review: { model: gpt-6.2-sol, reasoning: xhigh }
   maintenance: { model: gpt-6.2-sol, reasoning: xhigh }
 
+# Optional local Antigravity launcher settings. Use the host's existing agy login.
+# antigravity:
+#   command: agy
+#   linear_mcp_server: linear
+
 polling:
   linear_seconds: 120
   review_seconds: 180
@@ -60,7 +65,16 @@ repositories:
     team: YOUR-LINEAR-TEAM-ID
     project: YOUR-LINEAR-PROJECT-ID
     # nodes: { lead: mac, review: linux, merge: linux }
-    # Worktrees default to <path>/.symphony/worktrees; sessions start at <path>.
+    # Optional stage overrides. Omitted stages use Codex. Merge defaults to codex.review.
+    # Implementation uses the Lead provider. Antigravity Implementation inherits Lead settings.
+    # Use model slugs from agy models. Match the effort suffix when the slug includes one.
+    # Projects sharing a GitHub target need identical effective merge settings.
+    # agents:
+    #   lead: { provider: codex, model: gpt-6.2-sol, reasoning: high }
+    #   implementation: { model: gpt-6.2-sol, reasoning: xhigh }
+    #   review: { provider: antigravity, model: gemini-4-neon-high, reasoning: high }
+    #   merge: { provider: codex, model: gpt-6.2-sol, reasoning: xhigh }
+    # Worktrees default to <path>/.symphony/worktrees. Antigravity Lead starts in the ticket worktree.
     auto_merge: true
     concurrency:
       execution_tickets: 3

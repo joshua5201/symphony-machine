@@ -9,6 +9,7 @@ import {
 import { resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { z } from "zod";
+import type { AntigravityRunner } from "./antigravity.js";
 import type { CodexRunner } from "./codex.js";
 import { GitHub } from "./github.js";
 import {
@@ -32,6 +33,8 @@ type Options = {
     { path: string; worktreeRoot?: string; remote?: string }
   >;
   codex: Pick<CodexRunner, "run" | "failure">;
+  antigravity?: Pick<AntigravityRunner, "run">;
+  antigravityCommand?: string;
   workflow: string;
   resumeCommand?: string;
   pollIntervalMs?: number;
@@ -48,7 +51,7 @@ const journal = z.object({
   entries: z.array(entry),
 });
 
-/** A foreground worker. Connectivity is independent of the active Codex turns. */
+/** A foreground worker. Connectivity is independent of active agent turns. */
 export class NodeWorker {
   private readonly url: URL;
   private readonly journalPath: string;
@@ -165,6 +168,7 @@ export class NodeWorker {
       body: JSON.stringify({
         installationId: this.installationId,
         draining,
+        antigravity: Boolean(this.options.antigravity),
         reports: [...this.entries.values()],
       }),
       redirect: "error",
@@ -317,6 +321,15 @@ export class NodeWorker {
           `Prepared workspace for ${command.issueIdentifier} is missing`,
         );
       const { paths, input } = command;
+      const antigravity = input.provider === "antigravity";
+      const runner = antigravity
+        ? this.options.antigravity
+        : this.options.codex;
+      if (!runner)
+        throw new Error(
+          `Antigravity is unavailable on node ${this.options.nodeId}`,
+        );
+      const cwd = antigravity && workspace ? workspace.path : git.repo.path;
       const translate = (text: string) => {
         const replacements: [string, string][] = [
           [paths.repository, git.repo.path],
@@ -337,27 +350,30 @@ export class NodeWorker {
           );
         return text;
       };
-      const run = await this.options.codex.run({
+      const run = await runner.run({
         ...input,
-        cwd: git.repo.path,
+        cwd,
         prompt: translate(input.prompt),
         developerInstructions:
           input.developerInstructions === undefined
             ? undefined
             : translate(input.developerInstructions),
-        writableRoots: workspace ? [workspace.path] : undefined,
+        writableRoots: !antigravity && workspace ? [workspace.path] : undefined,
         skills: paths.executionSkill ? [executionSkill] : undefined,
         signal,
         onThread: (id) => {
           entry.thread = {
             id,
-            cwd: git.repo.path,
-            command: this.options.resumeCommand,
+            cwd,
+            command: antigravity
+              ? (this.options.antigravityCommand ?? "agy")
+              : this.options.resumeCommand,
           };
           this.persist();
         },
       });
       if (
+        !antigravity &&
         run.outcome === "failed" &&
         run.failure !== "auth" &&
         this.options.codex.failure

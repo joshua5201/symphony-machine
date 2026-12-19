@@ -55,6 +55,8 @@ const repo = {
   branch: z.string().min(1),
 };
 const runInput = z.object({
+  provider: z.enum(["codex", "antigravity"]).optional(),
+  role: z.enum(["execution", "review", "merge"]).optional(),
   threadId: z.string().optional(),
   title: z.string().optional(),
   prompt: z.string(),
@@ -63,6 +65,10 @@ const runInput = z.object({
   outputFormat: z.enum(["text", "json"]).optional(),
   config: z.record(z.string(), z.unknown()).optional(),
   developerInstructions: z.string().optional(),
+  implementation: z
+    .object({ model: z.string(), reasoning: z.string() })
+    .optional(),
+  direct: z.boolean().optional(),
 });
 const nodeCommand = z.discriminatedUnion("kind", [
   z.object({ ...repo, kind: z.literal("worktree-status"), issueIdentifier }),
@@ -105,7 +111,7 @@ const result = z.discriminatedUnion("status", [
   z.object({
     status: z.literal("failed"),
     error: z.string(),
-    auth: z.enum(["Codex", "Linear", "GitHub"]).optional(),
+    auth: z.enum(["Codex", "Antigravity", "Linear", "GitHub"]).optional(),
   }),
   z.object({ status: z.literal("interrupted"), error: z.string() }),
 ]);
@@ -124,6 +130,8 @@ export type NodeReport = z.infer<typeof nodeReport>;
 const pollRequest = z.object({
   installationId: z.uuid(),
   draining: z.boolean().default(false),
+  // Older workers omit this and would strip the provider field from a run.
+  antigravity: z.boolean().default(false),
   reports: z.array(nodeReport),
 });
 export const nodePollResponse = z.object({
@@ -136,6 +144,10 @@ export type NodePollResponse = z.infer<typeof nodePollResponse>;
 export class NodeUnavailableError extends Error {}
 export class NodeInterruptedError extends Error {}
 export class NodeCommandError extends Error {}
+
+function requiresAntigravity(command: NodeCommand): boolean {
+  return command.kind === "run" && command.input.provider === "antigravity";
+}
 
 type Node = { id: string; token: string; repositories: string[] };
 type Options = {
@@ -174,7 +186,12 @@ export class NodeTransport {
   >();
   private readonly lastSeen = new Map<
     string,
-    { at: number; installation: string; draining: boolean }
+    {
+      at: number;
+      installation: string;
+      draining: boolean;
+      antigravity: boolean;
+    }
   >();
   private closed = false;
 
@@ -333,6 +350,12 @@ export class NodeTransport {
         !row.payload)
     )
       throw new Error(`Remote command ${id} was already used`);
+    const assigned = nodeCommand.parse(
+      row?.payload ? JSON.parse(row.payload) : command,
+    );
+    const antigravity = requiresAntigravity(assigned);
+    const unsupported = () =>
+      new NodeUnavailableError(`Node ${node} does not support Antigravity`);
     if (!row) {
       if (
         options.existingOnly ||
@@ -342,7 +365,9 @@ export class NodeTransport {
         throw new NodeUnavailableError(
           `Remote command ${id} could not start on ${node}`,
         );
-      const payload = JSON.stringify(nodeCommand.parse(command));
+      if (antigravity && !this.lastSeen.get(node)?.antigravity)
+        throw unsupported();
+      const payload = JSON.stringify(assigned);
       this.db
         .prepare(
           `INSERT INTO node_commands (node_id, id, repo_id, kind, payload) VALUES (?,?,?,?,?)`,
@@ -402,6 +427,8 @@ export class NodeTransport {
         throw new NodeUnavailableError(
           `Waiting for the original journal on ${node} for command ${id}`,
         );
+      if (antigravity && !this.lastSeen.get(node)?.antigravity)
+        throw unsupported();
       await sleep(100);
       if (this.closed)
         throw new NodeUnavailableError("Node transport is closed");
@@ -539,10 +566,9 @@ export class NodeTransport {
           !configured.repositories.has(entry.repo_id)
         )
           continue;
-        reply.commands.push({
-          id: entry.id,
-          command: nodeCommand.parse(JSON.parse(entry.payload)),
-        });
+        const command = nodeCommand.parse(JSON.parse(entry.payload));
+        if (requiresAntigravity(command) && !body.antigravity) continue;
+        reply.commands.push({ id: entry.id, command });
         this.db
           .prepare(
             "UPDATE node_commands SET installation_id = ? WHERE node_id = ? AND id = ?",
@@ -558,6 +584,7 @@ export class NodeTransport {
       at: Date.now(),
       installation: body.installationId,
       draining: body.draining,
+      antigravity: body.antigravity,
     });
     this.respond(response, 200, reply);
   }

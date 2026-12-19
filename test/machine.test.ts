@@ -490,6 +490,7 @@ async function fixture(
     // separately by FakeLinear.updateIssue.
     if (task?.state === "Todo") task.state = "In Progress";
   });
+  const agy = Object.assign(new FakeCodex(), { checkAuth: async () => {} });
   const githubs = new Map(
     config.repositories.map((repo) => [
       repo.id,
@@ -512,6 +513,7 @@ async function fixture(
       (event, details) => logs.push({ event, details }),
       (repo) => githubFor(repo.id) as unknown as GitHub,
       nodes as unknown as NodeTransport | undefined,
+      agy,
     );
   let machine = makeMachine();
   t.after(async () => {
@@ -524,6 +526,7 @@ async function fixture(
     config,
     linear,
     codex,
+    agy,
     github,
     githubFor,
     logs,
@@ -2034,4 +2037,161 @@ test("failed outbox synchronization backs off instead of writing on every runner
   assert.equal(attempts, 3);
   assert.deepEqual(f.store.get("outbox"), []);
   assert.equal(f.linear.issues.get(task.id)!.state, "Blocked");
+});
+
+const neon = {
+  provider: "antigravity",
+  model: "gemini-4-neon-high",
+  reasoning: "high",
+} as const;
+
+test("project review uses Neon, preserves its session after reconfiguration and checks the current PR head", async (t) => {
+  const task = issue(1, { state: "In Review", prUrls: [pr(1).url] });
+  const f = await fixture(t, [task]);
+  const repo = f.config.repositories[0];
+  f.config.antigravity = {
+    command: "/opt/owner's bin/agy",
+    linear_mcp_server: "linear",
+  };
+  repo.agents = { review: neon };
+  f.github.prs.set(1, pr(1));
+  await f.machine.tick(1000);
+  await until(() => f.agy.runs.length === 1);
+  const { input, finish } = f.agy.runs[0];
+  assert.equal(input.role, "review");
+  assert.equal(input.model, neon.model);
+  assert.equal(input.reasoning, neon.reasoning);
+  assert.match(input.prompt, /expected head head-1/);
+  const ticket = f.machine.dashboard().projects[0].tickets[0];
+  assert.equal(ticket.provider, "antigravity");
+  assert.equal(
+    ticket.resumeCommand,
+    `cd -- ${repo.path} && '/opt/owner'"'"'s bin/agy' --conversation thread-1`,
+  );
+  finish({ outcome: "interrupted" });
+  await f.machine.drain();
+  repo.agents = undefined;
+  f.restart();
+  await f.machine.tick(3000);
+  await until(() => f.agy.runs.length === 2);
+  assert.equal(f.agy.runs[1].input.threadId, "thread-1");
+  assert.equal(f.codex.runs.length, 0);
+  f.github.prs.set(1, pr(1, { head: "newer" }));
+  f.agy.runs[1].finish({
+    outcome: "completed",
+    result: { decision: "ready_to_merge", summary: "stale", prNumber: 1 },
+  });
+  await f.machine.drain();
+  assert.equal(f.linear.issues.get(task.id)?.state, "In Review");
+  assert.equal(f.store.jobs()[0].reviewedHead, undefined);
+});
+
+test("Antigravity authentication pauses only the affected project and Resume retries its original review", async (t) => {
+  const task = issue(1, { state: "In Review", prUrls: [pr(1).url] });
+  const f = await fixture(
+    t,
+    [task],
+    [{ id: "other", team: "Other", project: "Other" }],
+  );
+  f.config.repositories[0].agents = { review: neon };
+  f.github.prs.set(1, pr(1));
+  await f.machine.tick(1000);
+  await until(() => f.agy.runs.length === 1);
+  f.agy.runs[0].finish({ outcome: "failed", failure: "auth" });
+  await f.machine.drain();
+  await f.machine.tick(3000);
+  const { projects, auth } = f.machine.dashboard();
+  assert.equal(auth, undefined);
+  assert.equal(projects[0].auth?.service, "Antigravity");
+  assert.equal(projects[1].effectivePaused, false);
+  assert.equal(f.linear.updates.length, 0);
+  assert.equal(f.agy.runs.length, 1);
+  const login = t.mock.method(f.agy, "checkAuth");
+  f.machine.setPaused("demo", false);
+  await f.machine.tick(5000);
+  await until(() => f.agy.runs.length === 2);
+  assert.equal(login.mock.callCount(), 1);
+  assert.equal(f.agy.runs[1].input.threadId, "thread-1");
+  f.agy.runs[1].finish({
+    outcome: "completed",
+    result: { decision: "ready_to_merge", summary: "reviewed", prNumber: 1 },
+  });
+  await f.machine.drain();
+  assert.equal(f.linear.issues.get(task.id)?.state, "Ready to merge");
+});
+
+test("pre-provider Lead threads stay on Codex until new-session, then delegate from the existing worktree", async (t) => {
+  const task = issue(1, {
+    labels: [
+      "Implementation model/gemini-4-carbon-medium",
+      "Implementation reasoning/medium",
+    ],
+  });
+  const f = await fixture(t, [task]);
+  const repo = f.config.repositories[0];
+  repo.agents = { lead: neon };
+  const workspace = await f.github.prepare(task.identifier);
+  f.store.save(
+    savedJob(task, "execution", {
+      threadId: "legacy",
+      status: "waiting",
+      workspace,
+    }),
+  );
+  await f.machine.tick(1000);
+  await until(() => f.codex.runs.length === 1);
+  assert.equal(f.codex.runs[0].input.threadId, "legacy");
+  f.codex.runs[0].finish({ outcome: "interrupted" });
+  await f.machine.drain();
+  await f.linear.updateIssue(task.id, {
+    state: "Todo",
+    addLabels: ["new-session"],
+  });
+  await f.machine.tick(3000);
+  await until(() => f.agy.runs.length === 1);
+  const { input } = f.agy.runs[0];
+  assert.equal(input.cwd, workspace.path);
+  assert.equal(input.threadId, undefined);
+  assert.equal(input.config, undefined);
+  assert.equal(input.direct, false);
+  assert.match(input.developerInstructions!, /gemini-4-carbon-medium/);
+  assert.equal(f.github.prepares.length, 1);
+  assert.equal(f.store.jobs()[0].route?.provider, "antigravity");
+});
+
+test("a mismatched Antigravity PR decision cannot advance Linear", async (t) => {
+  const task = issue(1, { state: "In Review", prUrls: [pr(1).url] });
+  const f = await fixture(t, [task]);
+  f.config.repositories[0].agents = { review: neon };
+  f.github.prs.set(1, pr(1));
+  await f.machine.tick(1000);
+  await until(() => f.agy.runs.length === 1);
+  f.agy.runs[0].finish({
+    outcome: "completed",
+    result: { decision: "ready_to_merge", summary: "reviewed", prNumber: 2 },
+  });
+  await f.machine.drain();
+  assert.equal(f.linear.issues.get(task.id)?.state, "Blocked");
+  assert.equal(f.store.jobs()[0].reviewedHead, undefined);
+});
+
+test("a rejected Auto preflight keeps the project on its chosen reviewer and never dispatches Codex", async (t) => {
+  const task = issue(1, { state: "In Review", prUrls: [pr(1).url] });
+  const f = await fixture(t, [task]);
+  f.config.repositories[0].agents = { review: neon };
+  f.github.prs.set(1, pr(1));
+  t.mock.method(f.agy, "run", async () => ({
+    threadId: "",
+    outcome: "failed",
+    error: "Auto mode is unavailable",
+  }));
+  await f.machine.tick(1000);
+  await f.machine.drain();
+  assert.equal(f.codex.runs.length, 0);
+  assert.equal(f.linear.issues.get(task.id)?.state, "Blocked");
+  const review = f.store.jobs()[0];
+  assert.equal(review.route?.provider, "antigravity");
+  assert.equal(review.threadId, undefined);
+  assert.equal(review.reviewedHead, undefined);
+  assert.match(review.summary!, /Auto mode is unavailable/);
 });
