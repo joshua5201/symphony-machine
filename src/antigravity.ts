@@ -1,7 +1,10 @@
+import { AgyOwner } from "./agy-owner.js";
 import { execFile, spawn } from "node:child_process";
 import { resolve } from "node:path";
+import { realpathSync } from "node:fs";
 import { createInterface } from "node:readline";
 import { promisify } from "node:util";
+import { prepareAgyPlanningWorkspace } from "./agy-workspace.js";
 import {
   outputSchema,
   parseResult,
@@ -11,6 +14,22 @@ import {
 import { SharedAuthError } from "./recovery.js";
 
 const execute = promisify(execFile);
+const reviewSchema = {
+  ...outputSchema,
+  properties: {
+    ...outputSchema.properties,
+    decision: {
+      type: "string",
+      enum: [
+        "ready_to_merge",
+        "needs_changes",
+        "needs_human",
+        "blocked",
+        "blocked_human",
+      ],
+    },
+  },
+};
 const autoFlags = ["--no-server", "--mode", "auto", "--sandbox"];
 const autoUnavailableDiagnostic =
   /(?:mode auto|auto mode).*(?:not available|unavailable|unsupported)/i;
@@ -20,6 +39,11 @@ const autoUnavailableError =
   "Antigravity Auto mode is unavailable on this host";
 const invalidModelError =
   "Antigravity rejected the configured model or reasoning effort";
+const implementationWorker = "implementation";
+const implementationComplete =
+  "@coordinator [symphony-implementation-complete]";
+const unverifiedImplementationError =
+  "Antigravity did not verify completion by the configured Implementation worker";
 const linearReads = [
   "get_issue",
   "list_issues",
@@ -106,6 +130,14 @@ function string(value: unknown): string {
   return typeof value === "string" ? value : "";
 }
 
+function jsonObject(value: unknown): Record<string, unknown> {
+  try {
+    return object(JSON.parse(string(value)));
+  } catch {
+    return {};
+  }
+}
+
 // Never return raw CLI errors, stderr or tool output. Also strip common
 // credentials and signed links if the agent repeats them in its final answer.
 function redact(text: string): string {
@@ -158,7 +190,7 @@ export class AntigravityRunner {
     model: string,
     reasoning: string,
     signal?: AbortSignal,
-  ): Promise<void> {
+  ): Promise<string> {
     let stdout: string;
     let stderr: string;
     let processFailed = false;
@@ -185,12 +217,7 @@ export class AntigravityRunner {
       stderr = string(diagnostic.stderr);
       processFailed = true;
     }
-    let result: Record<string, unknown>;
-    try {
-      result = object(JSON.parse(stdout));
-    } catch {
-      result = {};
-    }
+    const result = jsonObject(stdout);
     const diagnostic = `${stderr}\n${string(result.error)}`;
     if (authFailure.test(diagnostic)) throw new SharedAuthError("Antigravity");
     if (autoUnavailableDiagnostic.test(diagnostic))
@@ -201,9 +228,52 @@ export class AntigravityRunner {
       throw new Error(
         "Could not start the configured Antigravity CLI or verify Auto mode",
       );
+    const command = object(result.command);
+    const selection = object(command.data);
+    const modelId = string(selection.id);
+    if (
+      command.name !== "model" ||
+      (modelId !== model && modelId !== `${model}-${reasoning}`) ||
+      selection.effort !== reasoning
+    )
+      throw new Error(invalidModelError);
+    return modelId;
   }
 
   async run(input: RunInput): Promise<RunResult> {
+    if (
+      input.signal?.aborted ||
+      (input.role !== "review" && input.role !== "merge")
+    )
+      return this.runInWorkspace(input);
+
+    let workspace;
+    try {
+      workspace = await prepareAgyPlanningWorkspace(input.cwd);
+    } catch {
+      return {
+        threadId: input.threadId ?? "",
+        outcome: input.signal?.aborted ? "interrupted" : "failed",
+        error: input.signal?.aborted
+          ? "Run was aborted"
+          : "Could not prepare an isolated Antigravity planning workspace",
+      };
+    }
+    try {
+      return await this.runInWorkspace(
+        { ...input, cwd: workspace.cwd, writableRoots: undefined },
+        workspace,
+      );
+    } finally {
+      // Cleanup must not replace a result after an external handoff succeeded.
+      await workspace.remove().catch(() => {});
+    }
+  }
+
+  private async runInWorkspace(
+    input: RunInput,
+    planning?: Awaited<ReturnType<typeof prepareAgyPlanningWorkspace>>,
+  ): Promise<RunResult> {
     let threadId = input.threadId ?? "";
     const failureResult = (
       error: string,
@@ -235,8 +305,14 @@ export class AntigravityRunner {
       return failureResult("Antigravity requires a supported reasoning effort");
 
     const cwd = resolve(input.cwd);
+    let leadModel: string;
     try {
-      await this.checkAuto(cwd, input.model, input.reasoning, input.signal);
+      leadModel = await this.checkAuto(
+        cwd,
+        input.model,
+        input.reasoning,
+        input.signal,
+      );
     } catch (error) {
       if (input.signal?.aborted) return interrupted();
       const message =
@@ -249,18 +325,24 @@ export class AntigravityRunner {
       );
     }
     const implementation = input.direct ? undefined : input.implementation;
-    if (
-      implementation &&
-      (implementation.model !== input.model ||
-        implementation.reasoning !== input.reasoning)
-    ) {
+    let implementationModel: string | undefined;
+    if (implementation) {
       try {
-        await this.checkAuto(
-          cwd,
-          implementation.model,
-          implementation.reasoning,
-          input.signal,
-        );
+        implementationModel =
+          implementation.model === input.model &&
+          implementation.reasoning === input.reasoning
+            ? leadModel
+            : await this.checkAuto(
+                cwd,
+                implementation.model,
+                implementation.reasoning,
+                input.signal,
+              );
+        // The swarm tool selects a model ID, and exposes no separate effort argument.
+        if (!implementationModel.endsWith(`-${implementation.reasoning}`))
+          throw new Error(
+            "the Antigravity swarm model ID does not encode the configured effort",
+          );
       } catch (error) {
         if (input.signal?.aborted) return interrupted();
         if (error instanceof SharedAuthError)
@@ -281,9 +363,23 @@ export class AntigravityRunner {
     const reviewing = input.role === "review";
     const linearPermissions = (tools: string[]) =>
       tools.map((tool) => `mcp(${this.linearServer}/${tool})`);
+    // Installed workflow and skill files can be symlinks outside the checkout.
+    const instructions = new Set<string>();
+    for (const file of [
+      input.workflowPath,
+      ...(input.skills ?? []).map((skill) => skill.path),
+    ]) {
+      if (!file) continue;
+      instructions.add(file);
+      try {
+        instructions.add(realpathSync(file));
+      } catch {
+        // The agent reports a missing required instruction file as a blocker.
+      }
+    }
     const args = [
       ...autoFlags,
-      "--disable-slash-commands",
+      ...(implementationModel ? [] : ["--disable-slash-commands"]),
       "--model",
       input.model,
       "--effort",
@@ -292,8 +388,12 @@ export class AntigravityRunner {
       "stream-json",
       "--settings",
       JSON.stringify({
+        ...(implementationModel ? { disableSlashCommands: false } : {}),
+        ...(planning ? { allowNonWorkspaceAccess: false } : {}),
         permissions: {
           allow: [
+            ...(planning?.allow ?? []),
+            ...Array.from(instructions, (file) => `read_file(${file})`),
             ...linearPermissions(
               reviewing
                 ? linearReads
@@ -302,8 +402,15 @@ export class AntigravityRunner {
             ...githubReads.map((operation) => `command(gh ${operation})`),
             ...(reviewing ? ["command(gh pr review --comment)"] : []),
           ],
-          ...(reviewing
-            ? { deny: linearPermissions(reviewDeniedLinearWrites) }
+          ...(planning || reviewing
+            ? {
+                deny: [
+                  ...(planning?.deny ?? []),
+                  ...(reviewing
+                    ? linearPermissions(reviewDeniedLinearWrites)
+                    : []),
+                ],
+              }
             : {}),
         },
       }),
@@ -314,10 +421,20 @@ export class AntigravityRunner {
       if (root !== cwd) args.push("--add-dir", root);
     }
     if (threadId) args.push("--conversation", threadId);
-    if (!textOutput) args.push("--json-schema", JSON.stringify(outputSchema));
+    if (!textOutput)
+      args.push(
+        "--json-schema",
+        JSON.stringify(reviewing ? reviewSchema : outputSchema),
+      );
 
     const prompt = [
+      implementationModel
+        ? `Use the swarm tool with exactly one worker named ${implementationWorker} and the explicit model ID ${implementationModel}. This model ID includes the configured reasoning effort. On resume, inspect swarm status and the board, then reuse the matching worker and its existing evidence where applicable. Delegate implementation to that worker. In its brief, require it to post a message starting with ${implementationComplete} once the implementation work is complete, followed by its evidence. End the current turn after assigning the work so that the worker's board post can wake you in headless mode. Use read_board to verify the worker's completion and swarm action status to verify its actual model before handoff. Repeat both checks on resume. If the worker reports a blocker or the requested model is unavailable, stop the handoff and report the issue. Carry out the normal Lead verification and handoff yourself after the worker completes.`
+        : undefined,
       input.developerInstructions,
+      planning
+        ? "Use the project checkout for read-only context and GitHub for current pull request diffs. This stage runs from a temporary working directory."
+        : undefined,
       `Use the configured official Linear MCP server named ${this.linearServer}. For lazy-loaded tools, use call_mcp_tool with that ServerName and the documented ToolName and Arguments. If an MCP response points to a saved output file, read it before acting. Follow the supplied workflow and permission boundaries.`,
       reviewing
         ? "Use Linear for read-only context. Publish the review through GitHub. For a COMMENT review use gh pr review --comment with the pull request argument after --comment."
@@ -329,17 +446,31 @@ export class AntigravityRunner {
     ]
       .filter(Boolean)
       .join("\n\n");
-    args.push(`--print=${prompt}`);
+    args.push(`--print=${implementationModel ? "/swarm " : ""}${prompt}`);
 
     const detached = process.platform !== "win32";
+    const owner = new AgyOwner(this.command);
     let child;
     try {
+      if (
+        (input.jobId && !owner.claim("job:" + input.jobId)) ||
+        (threadId && !owner.claim("thread:" + threadId))
+      ) {
+        owner.release();
+        return failureResult(
+          "An Antigravity process is still active for this job or conversation",
+          "transient",
+        );
+      }
       child = spawn(this.command, args, {
         cwd,
         detached,
         stdio: ["ignore", "pipe", "pipe"],
       });
+      if (child.pid) owner.track(child.pid);
     } catch {
+      child?.kill();
+      owner.release();
       return failureResult("Could not start the configured Antigravity CLI");
     }
 
@@ -381,6 +512,8 @@ export class AntigravityRunner {
     let transient = false;
     let invalidModel = false;
     let autoUnavailable = false;
+    let implementationLastPost: number | undefined;
+    const implementationReports = new Set<number>();
     const diagnose = (diagnostic: string) => {
       authenticationRequired ||= authFailure.test(diagnostic);
       conversationMissing ||= missingConversation.test(diagnostic);
@@ -425,6 +558,19 @@ export class AntigravityRunner {
           );
           return;
         }
+        if (
+          implementationModel &&
+          (!Array.isArray(init.expanded_commands) ||
+            init.expanded_commands.length !== 1 ||
+            object(init.expanded_commands[0]).name !== "swarm")
+        ) {
+          rejectStream("Antigravity could not launch a headless swarm");
+          return;
+        }
+        if (implementationModel && init.model !== leadModel) {
+          rejectStream(invalidModelError);
+          return;
+        }
         if (this.active.has(id) && threadId !== id) {
           rejectStream(
             "An Antigravity run is already active on this conversation",
@@ -435,17 +581,71 @@ export class AntigravityRunner {
         initialized = true;
         threadId = id;
         try {
+          if (!owner.claim("thread:" + threadId) || !child.pid) {
+            rejectStream(
+              "An Antigravity run is already active on this conversation",
+            );
+            return;
+          }
           input.onThread?.(threadId);
         } catch {
           rejectStream("Could not record the Antigravity conversation");
         }
       } else if (event.event === "step_update") {
         const step = object(event.step_update);
-        if (step.step_type !== "tool" || step.state !== "ERROR") return;
+        if (step.step_type !== "tool") return;
         const tool = object(step.tool_info);
+        const name = string(step.tool_name) || string(tool.name);
+        if (initialized && implementationModel && step.state === "DONE") {
+          const params = object(tool.parameters);
+          if (name === "swarm" && params.action === "add") {
+            const worker = jsonObject(tool.output);
+            const workerId = string(worker.conversation_id);
+            implementationLastPost = undefined;
+            implementationReports.clear();
+            if (
+              params.name !== implementationWorker ||
+              params.model !== implementationModel ||
+              worker.status !== "added" ||
+              worker.name !== implementationWorker ||
+              worker.model !== implementationModel ||
+              !identifier.test(workerId) ||
+              workerId === threadId
+            ) {
+              rejectStream(unverifiedImplementationError);
+              return;
+            }
+          } else if (name === "swarm" && params.action === "status") {
+            const { members } = jsonObject(tool.output);
+            const workers = Array.isArray(members)
+              ? members.map(object).filter(({ role }) => role === "worker")
+              : [];
+            const [worker] = workers;
+            implementationLastPost =
+              workers.length === 1 &&
+              worker.name === implementationWorker &&
+              worker.model === implementationModel &&
+              worker.killed === false &&
+              typeof worker.last_post_seq === "number"
+                ? worker.last_post_seq
+                : undefined;
+          } else if (name === "read_board") {
+            const { messages } = jsonObject(tool.output);
+            if (Array.isArray(messages)) {
+              for (const { agent, seq, text } of messages.map(object)) {
+                if (
+                  agent === implementationWorker &&
+                  typeof seq === "number" &&
+                  string(text).startsWith(implementationComplete)
+                )
+                  implementationReports.add(seq);
+              }
+            }
+          }
+        }
+        if (step.state !== "ERROR") return;
         const output = string(tool.output) || string(step.error);
         if (deniedAction.test(output)) permissionDenied = true;
-        const name = string(step.tool_name) || string(tool.name);
         if (
           name.startsWith(`mcp_${this.linearServer}_`) ||
           (name === "call_mcp_tool" &&
@@ -536,6 +736,12 @@ export class AntigravityRunner {
         return failureResult(
           "Antigravity did not return a result for the current conversation",
         );
+      if (
+        implementationModel &&
+        (implementationLastPost === undefined ||
+          !implementationReports.has(implementationLastPost))
+      )
+        return failureResult(unverifiedImplementationError);
 
       if (textOutput) {
         const response = string(terminal.response);
@@ -544,7 +750,15 @@ export class AntigravityRunner {
           : failureResult("Antigravity completed without a final message");
       }
       try {
-        const result = parseResult(JSON.stringify(terminal.structured_output));
+        const value = object(terminal.structured_output);
+        const humanDecision = reviewing && value.decision === "blocked_human";
+        const result = parseResult(
+          JSON.stringify(
+            humanDecision ? { ...value, decision: "blocked" } : value,
+          ),
+        );
+        if (!result.summary.trim()) throw new Error("Empty handoff");
+        if (humanDecision) result.humanDecision = true;
         return {
           threadId,
           outcome: "completed",
@@ -565,6 +779,7 @@ export class AntigravityRunner {
       input.signal?.removeEventListener("abort", stop);
       clearTimeout(killTimer);
       if (threadId) this.active.delete(threadId);
+      owner.release();
     }
   }
 }

@@ -11,11 +11,14 @@ export interface AgentResult {
     | "blocked"
     | "done";
   summary: string;
+  humanDecision?: boolean;
   prNumber?: number;
   issueIds?: string[];
 }
 
 export interface RunInput {
+  jobId?: string;
+  workflowPath?: string;
   threadId?: string;
   title?: string;
   provider?: "codex" | "antigravity";

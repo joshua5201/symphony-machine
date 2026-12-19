@@ -267,12 +267,20 @@ export class Machine {
     input = {
       ...input,
       ...route,
+      ...(route.provider === "antigravity" ? { jobId: job.id } : {}),
       role: stage === "lead" ? "execution" : stage,
       onThread: (id) => {
         job.route = defaults;
         saveThread?.(id);
       },
     };
+    if (stage !== "lead" && route.provider === "antigravity") {
+      input.prompt += `\nUse --repo ${r.github} on gh pr and gh run commands. The temporary workspace has no authenticated remote. Use GitHub to verify the assigned commits.`;
+    }
+    if (stage === "review" && route.provider === "antigravity") {
+      input.prompt += `
+Linear is read-only for this reviewer. The coordinator records all Linear changes. For a human decision or missing authority return blocked_human with the exact question and recovery condition in summary. Use blocked for unavailable external dependencies only. Include this exact marker in the GitHub COMMENT review body with DECISION replaced by your returned decision: [symphony-review ${job.reviewAttempt} DECISION]`;
+    }
     if (stage === "lead" && route.implementation) {
       const direct =
         labels.includes("Symphony mode/Direct") || labels.includes("Direct");
@@ -297,6 +305,7 @@ export class Machine {
     if (local) {
       if (route.provider === "codex") return this.runner.run(input);
       if (!this.agy) throw new Error("Antigravity runner unavailable");
+      input.workflowPath = this.config.codex.workflow;
       const result = await this.agy.run(
         job.workspace
           ? { ...input, cwd: job.workspace.path, writableRoots: undefined }
@@ -1571,6 +1580,7 @@ export class Machine {
           continue;
         }
         j.fingerprint = fingerprint;
+        j.reviewAttempt = randomUUID();
         j.prNumber = number;
         j.head = pr.head;
       }
@@ -1635,7 +1645,25 @@ export class Machine {
             this.saveAgentResult(j);
             return;
           }
-          j.reviewedHead = head;
+          if (
+            j.route?.provider === "antigravity" &&
+            result.decision !== "blocked"
+          ) {
+            const marker = `[symphony-review ${j.reviewAttempt} ${result.decision}]`;
+            if (
+              !j.reviewAttempt ||
+              !reviewedContext.reviews.some(
+                (review) =>
+                  review.commitId === head &&
+                  review.state === "COMMENTED" &&
+                  review.body.includes(marker),
+              )
+            )
+              throw new JobFailure(
+                "Missing GitHub COMMENT review for the current attempt, decision and PR head",
+              );
+          }
+          if (result.decision !== "blocked") j.reviewedHead = head;
           j.fingerprint = JSON.stringify([
             current.head,
             latestIssue.title,
@@ -1669,6 +1697,9 @@ export class Machine {
             this.sync({
               issueId: issue.id,
               state: r.states.blocked,
+              addLabels: result.humanDecision
+                ? [this.config.linear.needs_human_label]
+                : undefined,
               comment: result.summary,
             });
           } else

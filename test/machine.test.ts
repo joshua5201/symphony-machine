@@ -9,7 +9,7 @@ import {
   type RunInput,
   type RunResult,
 } from "../src/codex.js";
-import { type GitHub, type PrInfo } from "../src/github.js";
+import { type GitHub, type PrInfo, type PrReview } from "../src/github.js";
 import { type LinearClient, type LinearIssue } from "../src/linear.js";
 import { Machine } from "../src/machine.js";
 import {
@@ -174,6 +174,7 @@ class FakeGitHub {
     return this.target;
   }
   prs = new Map<number, PrInfo>();
+  reviews: PrReview[] = [];
   reviewFingerprints = new Map<number, string>();
   prepares: string[] = [];
   cleanups: number[] = [];
@@ -199,7 +200,7 @@ class FakeGitHub {
   async reviewContext(number: number) {
     return {
       fingerprint: this.reviewFingerprints.get(number) ?? `context-${number}`,
-      reviews: [],
+      reviews: this.reviews,
       comments: [],
       inlineComments: [],
     };
@@ -2062,6 +2063,8 @@ test("project review uses Neon, preserves its session after reconfiguration and 
   assert.equal(input.model, neon.model);
   assert.equal(input.reasoning, neon.reasoning);
   assert.match(input.prompt, /expected head head-1/);
+  assert.ok(input.prompt.includes("--repo " + repo.github));
+  assert.equal(input.workflowPath, f.config.codex.workflow);
   const ticket = f.machine.dashboard().projects[0].tickets[0];
   assert.equal(ticket.provider, "antigravity");
   assert.equal(
@@ -2112,6 +2115,7 @@ test("Antigravity authentication pauses only the affected project and Resume ret
   await until(() => f.agy.runs.length === 2);
   assert.equal(login.mock.callCount(), 1);
   assert.equal(f.agy.runs[1].input.threadId, "thread-1");
+  f.github.reviews.push(postedReview(f.agy.runs[1].input));
   f.agy.runs[1].finish({
     outcome: "completed",
     result: { decision: "ready_to_merge", summary: "reviewed", prNumber: 1 },
@@ -2195,3 +2199,67 @@ test("a rejected Auto preflight keeps the project on its chosen reviewer and nev
   assert.equal(review.reviewedHead, undefined);
   assert.match(review.summary!, /Auto mode is unavailable/);
 });
+
+function postedReview(input: RunInput): PrReview {
+  const marker = input.prompt.match(
+    /\[symphony-review [a-f0-9-]+ DECISION\]/,
+  )?.[0];
+  assert.ok(marker);
+  return {
+    id: 1,
+    author: "reviewer",
+    url: pr(1).url + "#pullrequestreview-1",
+    body: marker.replace("DECISION", "ready_to_merge"),
+    commitId: pr(1).head,
+    state: "COMMENTED",
+    submittedAt: new Date().toISOString(),
+  };
+}
+
+for (const scenario of [
+  "missing",
+  "wrong head",
+  "old attempt",
+  "wrong decision",
+  "human",
+  "dependency",
+]) {
+  test(`Antigravity review handoff with ${scenario}`, async (t) => {
+    const task = issue(1, {
+      state: "In Review",
+      labels: ["Feature"],
+      prUrls: [pr(1).url],
+    });
+    const f = await fixture(t, [task]);
+    f.config.repositories[0].agents = { review: neon };
+    f.github.prs.set(1, pr(1));
+    await f.machine.tick(1000);
+    await until(() => f.agy.runs.length === 1);
+    const { input, finish } = f.agy.runs[0];
+    const review = postedReview(input);
+    if (scenario === "wrong head") review.commitId = "old";
+    if (scenario === "old attempt")
+      review.body = "[symphony-review old ready_to_merge]";
+    if (scenario === "wrong decision")
+      review.body = review.body.replace("ready_to_merge", "needs_changes");
+    const blocked = scenario === "human" || scenario === "dependency";
+    if (scenario !== "missing" && !blocked) f.github.reviews.push(review);
+    finish({
+      outcome: "completed",
+      result: {
+        decision: blocked ? "blocked" : "ready_to_merge",
+        summary: "Permission needed to proceed",
+        humanDecision: scenario === "human",
+        prNumber: 1,
+      },
+    });
+    await f.machine.drain();
+    const latest = f.linear.issues.get(task.id)!;
+    assert.equal(latest.state, "Blocked");
+    assert.deepEqual(
+      latest.labels,
+      scenario === "human" ? ["Feature", "needs-human"] : ["Feature"],
+    );
+    if (!blocked) assert.equal(f.store.jobs()[0].reviewedHead, undefined);
+  });
+}

@@ -352,6 +352,7 @@ export class NodeWorker {
       };
       const run = await runner.run({
         ...input,
+        ...(antigravity ? { workflowPath: this.options.workflow } : {}),
         cwd,
         prompt: translate(input.prompt),
         developerInstructions:

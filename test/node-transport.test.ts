@@ -154,6 +154,7 @@ test("Antigravity worker resumes the assigned conversation in its ticket worktre
       ...command.input,
       provider: "antigravity",
       role: "execution",
+      jobId: "stable-job-id",
       threadId: conversation,
       model: "gemini-4-neon",
       reasoning: "high",
@@ -186,6 +187,8 @@ test("Antigravity worker resumes the assigned conversation in its ticket worktre
         assert.equal(input.cwd, workspace);
         assert.equal(input.writableRoots, undefined);
         assert.equal(input.threadId, conversation);
+        assert.equal(input.jobId, "stable-job-id");
+        assert.equal(input.workflowPath, workerOptions.workflow);
         assert.equal(input.role, "execution");
         assert.equal(input.model, assignment.input.model);
         assert.equal(input.reasoning, assignment.input.reasoning);

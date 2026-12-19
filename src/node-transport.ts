@@ -41,6 +41,7 @@ const runResult = z.object({
         "done",
       ]),
       summary: z.string(),
+      humanDecision: z.boolean().optional(),
       prNumber: prNumber.optional(),
       issueIds: z.array(z.string()).optional(),
     })
@@ -55,6 +56,7 @@ const repo = {
   branch: z.string().min(1),
 };
 const runInput = z.object({
+  jobId: z.string().optional(),
   provider: z.enum(["codex", "antigravity"]).optional(),
   role: z.enum(["execution", "review", "merge"]).optional(),
   threadId: z.string().optional(),

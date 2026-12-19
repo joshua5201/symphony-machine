@@ -37,6 +37,7 @@ export type Job = {
   head?: string;
   // Last completed independent PR review; discussion remains on GitHub.
   reviewedHead?: string;
+  reviewAttempt?: string;
   fingerprint?: string;
   transientRetryAt?: number;
   summary?: string;

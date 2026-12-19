@@ -25,6 +25,7 @@ async function fixture(
     loginCode?: number;
     preflightStderr?: string;
     preflightCode?: number;
+    preflightModel?: { id: string; effort: string };
     wait?: boolean;
   } = {},
 ) {
@@ -44,7 +45,8 @@ if (args[0] === "login") {
   process.exitCode = options.loginCode ?? 0;
 } else if (args.includes("--print=/model")) {
   if (options.preflightStderr) process.stderr.write(options.preflightStderr + "\\n");
-  process.stdout.write(JSON.stringify({ status: "SUCCESS", num_turns: 0 }));
+  const model = options.preflightModel ?? { id: args[args.indexOf("--model") + 1], effort: args[args.indexOf("--effort") + 1] };
+  process.stdout.write(JSON.stringify({ status: "SUCCESS", num_turns: 0, command: { name: "model", data: model } }));
   process.exitCode = options.preflightCode ?? 0;
 } else {
   const resumedAt = args.indexOf("--conversation");
@@ -54,7 +56,8 @@ if (args[0] === "login") {
     const waiting = setInterval(() => {}, 500);
     process.on("SIGINT", () => setTimeout(() => clearInterval(waiting), 20));
   }
-  if (options.init !== false) send({ event: "init", conversation_id: id, init: { tools: ["call_mcp_tool"], permission_mode: "request-review" }, ...options.init });
+  const expanded = args.some((arg) => arg.startsWith("--print=/swarm ")) ? [{ name: "swarm", type: "skill" }] : [];
+  if (options.init !== false) send({ event: "init", conversation_id: id, init: { model: args[args.indexOf("--model") + 1], tools: ["call_mcp_tool"], permission_mode: "request-review", expanded_commands: expanded }, ...options.init });
   for (const event of options.events ?? []) send(event);
   if (options.stderr) process.stderr.write(options.stderr + "\\n");
   if (!options.wait && options.result !== false) send({
@@ -148,24 +151,178 @@ test("pins the configured agy model, effort, workspace, conversation and invocat
   assert.ok(prompt?.includes("/skills/SKILL.md"));
 });
 
-test("checks the delegated model separately and skips that check in Direct mode", async (t) => {
-  const { input, runner, calls } = await fixture(t);
-  const implementation = { model: "gemini-4-hydrogen-low", reasoning: "low" };
+const implementation = { model: "gemini-4-hydrogen-low", reasoning: "low" };
+
+function toolResult(
+  name: string,
+  parameters: Record<string, unknown>,
+  output: Record<string, unknown>,
+) {
+  return {
+    event: "step_update",
+    step_update: {
+      step_type: "tool",
+      state: "DONE",
+      tool_name: name,
+      tool_info: { parameters, output: JSON.stringify(output) },
+    },
+  };
+}
+
+const workerMember = {
+  name: "implementation",
+  role: "worker",
+  model: implementation.model,
+  killed: false,
+  last_post_seq: 2,
+};
+const workerAdded = toolResult(
+  "swarm",
+  { action: "add", name: "implementation", model: implementation.model },
+  {
+    status: "added",
+    name: "implementation",
+    model: implementation.model,
+    conversation_id: "worker-conversation",
+  },
+);
+const workerRoster = toolResult(
+  "swarm",
+  { action: "status" },
+  { members: [workerMember] },
+);
+const completion = {
+  seq: 2,
+  agent: "implementation",
+  text: "@coordinator [symphony-implementation-complete] WORKER_OK",
+};
+const workerBoard = toolResult(
+  "read_board",
+  { since: 0 },
+  { messages: [completion] },
+);
+
+test("accepts a delegated swarm only after a matching worker reports completion", async (t) => {
+  const { input, runner, calls } = await fixture(t, {
+    events: [workerAdded, workerBoard, workerRoster],
+  });
   assert.equal(
     (await runner.run({ ...input, implementation })).outcome,
     "completed",
   );
+  const [leadProbe, workerProbe, dispatch] = await calls();
+  assert.ok(leadProbe.args.includes("--print=/model"));
+  assert.ok(workerProbe.args.includes("--print=/model"));
+  assert.equal(
+    workerProbe.args[workerProbe.args.indexOf("--model") + 1],
+    implementation.model,
+  );
+  assert.equal(
+    workerProbe.args[workerProbe.args.indexOf("--effort") + 1],
+    implementation.reasoning,
+  );
+  assert.ok(dispatch.args.some((arg) => arg.startsWith("--print=/swarm ")));
+  assert.ok(!dispatch.args.includes("--disable-slash-commands"));
+});
+
+test("uses roster and board evidence from the same resumed swarm", async (t) => {
+  const { input, runner } = await fixture(t, {
+    events: [workerRoster, workerBoard],
+  });
+  const result = await runner.run({
+    ...input,
+    implementation,
+    threadId: "saved-conversation",
+  });
+  assert.equal(result.outcome, "completed");
+  assert.equal(result.threadId, "saved-conversation");
+});
+
+test("rejects delegated completion without actual matching swarm evidence", async (t) => {
+  for (const events of [
+    [],
+    [workerAdded, workerRoster],
+    [workerAdded, workerBoard],
+    [
+      workerAdded,
+      workerBoard,
+      toolResult(
+        "swarm",
+        { action: "status" },
+        {
+          members: [{ ...workerMember, model: "gemini-4-hydrogen-medium" }],
+        },
+      ),
+    ],
+    [
+      workerAdded,
+      workerRoster,
+      toolResult(
+        "read_board",
+        { since: 0 },
+        {
+          messages: [{ ...completion, agent: "coordinator" }],
+        },
+      ),
+    ],
+    [
+      workerAdded,
+      workerRoster,
+      toolResult(
+        "read_board",
+        { since: 0 },
+        {
+          messages: [{ ...completion, seq: 1 }],
+        },
+      ),
+    ],
+  ]) {
+    const { input, runner } = await fixture(t, { events });
+    const result = await runner.run({ ...input, implementation });
+    assert.equal(result.outcome, "failed");
+    assert.match(result.error ?? "", /configured Implementation worker/);
+  }
+});
+
+test("rejects a delegated launch when the CLI did not expand the swarm command", async (t) => {
+  const { input, runner } = await fixture(t, {
+    init: {
+      init: { expanded_commands: [], permission_mode: "request-review" },
+    },
+    events: [workerAdded, workerBoard, workerRoster],
+  });
+  const result = await runner.run({ ...input, implementation });
+  assert.equal(result.outcome, "failed");
+  assert.match(result.error ?? "", /could not launch a headless swarm/);
+});
+
+test("rejects model and effort substitutions before sending a prompt", async (t) => {
+  for (const preflightModel of [
+    { id: "gemini-4-neon-high", effort: "low" },
+    { id: "gemini-4-hydrogen-high", effort: "high" },
+  ]) {
+    const { input, runner, calls } = await fixture(t, { preflightModel });
+    const result = await runner.run({ ...input, implementation });
+    assert.equal(result.outcome, "failed");
+    assert.match(
+      result.error ?? "",
+      /rejected the configured model or reasoning/,
+    );
+    assert.equal((await calls()).length, 1);
+  }
+});
+
+test("Direct uses the configured Lead model without a swarm or worker preflight", async (t) => {
+  const { input, runner, calls } = await fixture(t);
   assert.equal(
     (await runner.run({ ...input, implementation, direct: true })).outcome,
     "completed",
   );
-  const probes = (await calls()).filter(({ args }) =>
-    args.includes("--print=/model"),
-  );
-  assert.deepEqual(
-    probes.map(({ args }) => args[args.indexOf("--model") + 1]),
-    [input.model, implementation.model, input.model],
-  );
+  const [probe, dispatch] = await calls();
+  assert.equal((await calls()).length, 2);
+  assert.ok(probe.args.includes("--print=/model"));
+  assert.ok(dispatch.args.includes("--disable-slash-commands"));
+  assert.ok(!dispatch.args.some((arg) => arg.startsWith("--print=/swarm ")));
 });
 
 test("gives the reviewer read-only Linear access and a GitHub COMMENT review command", async (t) => {
@@ -383,3 +540,18 @@ test(
     assert.equal((await calls()).length, 2);
   },
 );
+
+test("a human decision from a read-only reviewer reaches the coordinator", async (t) => {
+  const { runner, input } = await fixture(t, {
+    result: {
+      structured_output: {
+        ...structured,
+        decision: "blocked_human",
+        summary: "May we publish? Resume after approval.",
+      },
+    },
+  });
+  const response = await runner.run({ ...input, role: "review" });
+  assert.equal(response.result?.decision, "blocked");
+  assert.equal(response.result?.humanDecision, true);
+});
