@@ -49,6 +49,8 @@ Edit the gitignored `symphony.yaml`, using the [annotated example](symphony.exam
 
 The example enables automatic merging and daily maintenance. Review `auto_merge` and `maintenance` before starting; set `auto_merge: false` or `maintenance.enabled: false` if you do not want those actions.
 
+Maintenance checks one of [13 directions](src/maintenance.ts) per repository per interval. At the daily setting, a full rotation takes about 13 days. Each direction starts with a snapshot and tracks its own last successful commit. Later rounds skip the agent when that commit is still current. Adding directions preserves existing checkpoints.
+
 Keep credentials in existing login stores or environment variables, never in this file or Git.
 
 ### 3. Authorize Linear

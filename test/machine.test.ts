@@ -556,16 +556,34 @@ test("maintenance rotates directions with independent successful commit checkpoi
   const f = await fixture(t);
   f.config.maintenance.enabled = true;
   const interval = f.config.maintenance.interval_hours * 3600000;
+  const designRiskGuidance = Object.entries({
+    "invalid-state": /combination forbidden by the contract/,
+    "closed-set-dispatch": /missed case silently inherits another member/,
+    "type-safety": /external input.*boundary validation/,
+    "change-amplification": /coordinated edits/,
+    "hidden-coupling": /undocumented initialization order/,
+    "failure-lifecycle": /duplicate effects.*idempotency/,
+  });
+  const unscannedDesignRisks = new Set(designRiskGuidance.map(([id]) => id));
   let now = 1000;
   for (const [index, direction] of maintenanceDirections.entries()) {
     f.github.target = `commit-${index}`;
     await f.machine.tick(now);
     await until(() => f.codex.runs.length === index + 1);
     const job = f.store.jobs().findLast((j) => j.role === "maintenance")!;
+    const prompt = f.codex.runs[index].input.prompt;
     assert.deepEqual(job.maintenance, {
       direction: direction.id,
       to: `commit-${index}`,
     });
+    for (const [id, guidance] of designRiskGuidance) {
+      if (job.maintenance!.direction === id) {
+        assert.match(prompt, guidance);
+        unscannedDesignRisks.delete(id);
+      } else {
+        assert.doesNotMatch(prompt, guidance);
+      }
+    }
     f.codex.runs[index].finish({
       outcome: "completed",
       result: { decision: "done", summary: "No justified findings." },
@@ -573,6 +591,11 @@ test("maintenance rotates directions with independent successful commit checkpoi
     await f.machine.drain();
     now += interval;
   }
+  assert.deepEqual(
+    [...unscannedDesignRisks],
+    [],
+    "Each required design risk must get a turn",
+  );
   f.restart();
   f.github.target = "new-head";
   await f.machine.tick(now);
@@ -1695,9 +1718,13 @@ test("independent PR review promotes Direct delivery to the configured ready sta
   f.github.prs.set(1, pr(1));
   await f.machine.tick(1_000);
   await until(() => f.codex.runs.length === 1);
-  assert.match(f.codex.runs[0].input.prompt, /independent Code Reviewer/);
-  assert.match(f.codex.runs[0].input.prompt, /First independent PR review/);
-  assert.match(f.codex.runs[0].input.prompt, /GitHub PR/);
+  const prompt = f.codex.runs[0].input.prompt;
+  assert.match(prompt, /independent Code Reviewer/);
+  assert.match(prompt, /First independent PR review/);
+  assert.match(prompt, /設計風險檢查/);
+  assert.match(prompt, /if\/else.*credentials/);
+  assert.match(prompt, /boundary validation, idempotency/);
+  assert.match(prompt, /GitHub PR/);
   f.codex.runs[0].finish({
     outcome: "completed",
     result: {
@@ -1735,12 +1762,15 @@ test("same-head Lead PR dispositions resume incremental review after findings re
   await f.machine.tick(3_000);
   await until(() => f.codex.runs.length === 2);
   assert.equal(f.codex.runs[1].input.threadId, "thread-1");
+  const prompt = f.codex.runs[1].input.prompt;
   assert.match(
-    f.codex.runs[1].input.prompt,
+    prompt,
     /Incremental re-review.*Last completed review head: head-1/,
   );
-  assert.match(f.codex.runs[1].input.prompt, /If the head is unchanged/);
-  assert.match(f.codex.runs[1].input.prompt, /reasoned Lead disposition/);
+  assert.match(prompt, /If the head is unchanged/);
+  assert.match(prompt, /設計風險檢查.*within this round's scope/);
+  assert.match(prompt, /unchanged and unaffected by the new diff/);
+  assert.match(prompt, /reasoned Lead disposition/);
   f.codex.runs[1].finish({
     outcome: "completed",
     result: {

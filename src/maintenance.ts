@@ -41,6 +41,36 @@ export const maintenanceDirections = [
     focus: "Documentation drift",
     guidance: "Investigate comments and usage documentation that contradict current behavior. Check the authoritative requirement before deciding whether the code or documentation is wrong; do not silently rewrite requirements to match implementation.",
   },
+  {
+    id: "invalid-state",
+    focus: "Invalid state combinations",
+    guidance: "Trace flags, optional fields and transitions to a reachable combination forbidden by the contract, such as success without a required result. Check constructors, validation and persisted data before proposing a model change.",
+  },
+  {
+    id: "closed-set-dispatch",
+    focus: "Incomplete dispatch over closed sets",
+    guidance: "Trace per-member mappings for names, credentials and behavior. Check whether a missed case silently inherits another member's value via a conditional, default or lookup. Verify upstream narrowing and compile-time coverage. Preserve boolean choices and intentional groupings. Do not invent support for future members.",
+  },
+  {
+    id: "type-safety",
+    focus: "Unsupported type assumptions",
+    guidance: "Follow external input and interchangeable identifiers to their consumers. Identify invalid values accepted through assertions, unchecked nulls or overly broad types. Check actual boundary validation and trusted contracts before claiming a gap.",
+  },
+  {
+    id: "change-amplification",
+    focus: "Scattered changes to one business decision",
+    guidance: "Use history and callers to find decisions that repeatedly require coordinated edits or have caused missed updates. Identify the shared rule and concrete cost. Co-changing files alone do not justify merging distinct responsibilities.",
+  },
+  {
+    id: "hidden-coupling",
+    focus: "Implicit ordering and shared state dependencies",
+    guidance: "Trace callers that depend on undocumented initialization order or mutations in another module. Show a supported path that breaks the assumption. Preserve sequencing guaranteed by the interface or framework.",
+  },
+  {
+    id: "failure-lifecycle",
+    focus: "Side effects and resource ownership under failure",
+    guidance: "Trace retries, lost acknowledgements, interruption and concurrent check-then-act operations. Identify duplicate effects, inconsistent progress or unsafe cleanup. Verify transaction boundaries, idempotency guarantees and ownership on cancellation before proposing a fix.",
+  },
 ] as const;
 
 export type MaintenanceScan = {
