@@ -1,0 +1,1 @@
+Investigate layers, adapters, extension mechanisms and configuration added without a current requirement. A single implementation alone does not prove an abstraction unnecessary; check callers and the original design rationale.

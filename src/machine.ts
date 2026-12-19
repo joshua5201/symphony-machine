@@ -25,7 +25,7 @@ import { targetKey, targetProjects, targetStateId } from "./targets.js";
 import type { DashboardSnapshot, DashboardTicket } from "./dashboard.js";
 import {
   contract,
-  executionInstructions,
+  renderPrompt,
   executionPrompt,
   executionSkill,
   maintenancePrompt,
@@ -276,11 +276,15 @@ export class Machine {
       },
     };
     if (stage !== "lead" && route.provider === "antigravity") {
-      input.prompt += `\nUse --repo ${r.github} on gh pr and gh run commands. The temporary workspace has no authenticated remote. Use GitHub to verify the assigned commits.`;
+      input.prompt +=
+        "\n" + renderPrompt("antigravity/github", { github: r.github });
     }
     if (stage === "review" && route.provider === "antigravity") {
-      input.prompt += `
-Linear is read-only for this reviewer. The coordinator records all Linear changes. For a human decision or missing authority return blocked_human with the exact question and recovery condition in summary. Use blocked for unavailable external dependencies only. Include this exact marker in the GitHub COMMENT review body with DECISION replaced by your returned decision: [symphony-review ${job.reviewAttempt} DECISION]`;
+      input.prompt +=
+        "\n" +
+        renderPrompt("antigravity/review-handoff", {
+          attempt: job.reviewAttempt,
+        });
     }
     if (stage === "lead" && route.implementation) {
       const direct =
@@ -299,12 +303,14 @@ Linear is read-only for this reviewer. The coordinator records all Linear change
         };
       } else {
         if (!direct)
-          input.prompt += `\nDelegated handoff override. Keep the issue in the configured In Progress state while delivering. Do not change it to In Review yourself. After all PR handoff requirements pass, end your final response with ${requestReview} on its own line. The coordinator moves the ticket to review after verifying worker evidence. Omit that line for unfinished or blocked work.`;
+          input.prompt +=
+            "\n" +
+            renderPrompt("antigravity/delegated-handoff", { requestReview });
         input.developerInstructions = [
           input.developerInstructions,
           direct
-            ? "Direct mode. Implement the task yourself."
-            : `Delegated mode. Use Antigravity swarm to assign implementation to workers using model ${model} with ${reasoning} effort. Verify and record the actual worker model and effort in the workpad. If unavailable or not honored, report the blocker; do not switch models or implement directly.`,
+            ? renderPrompt("antigravity/direct")
+            : renderPrompt("antigravity/delegated", { model, reasoning }),
         ].join("\n");
       }
     }
@@ -1427,7 +1433,7 @@ Linear is read-only for this reviewer. The coordinator records all Linear change
             writableRoots: [j.workspace.path],
             outputFormat: "text",
             skills: [executionSkill],
-            developerInstructions: executionInstructions,
+            developerInstructions: renderPrompt("execution-instructions"),
             prompt: executionPrompt(c, r, issue, j),
             signal,
           });
@@ -1646,18 +1652,12 @@ Linear is read-only for this reviewer. The coordinator records all Linear change
       this.launch(
         j,
         async (signal) => {
+          const common = contract(this.config, r);
           const response = await this.runTicket(r, j, issue, {
             title: `${issue.identifier} · Review`,
             cwd: r.path,
-            developerInstructions: contract(this.config, r),
-            prompt: reviewPrompt(
-              this.config,
-              r,
-              issue,
-              number,
-              head,
-              j.reviewedHead,
-            ),
+            developerInstructions: common,
+            prompt: reviewPrompt(common, issue, number, head, j.reviewedHead),
             signal,
           });
           if (response.outcome === "interrupted") {
@@ -2170,13 +2170,19 @@ Linear is read-only for this reviewer. The coordinator records all Linear change
           states,
         }));
       this.launch(j, async (signal) => {
+        const common = contract(this.config, planner);
         const response = await this.runAgent(planner, j, {
           threadId: j.threadId,
           cwd: planner.path,
           title: `${planner.id} · Merge planning`,
-          developerInstructions: contract(this.config, planner),
-          prompt: `${contract(this.config, planner)}
-You are the Merge planning agent for group ${group.id}, separate from the programmatic coordinator that executes merges. The candidate's project's Ready to merge status is the authoritative completed-review handoff, including when needs-human remains. This group has fixed membership, even for a single candidate. Decide which candidates should merge and in which order. The coordinator retains this order across individual merges; later Ready PRs wait for a later group. Read related Linear issues and relevant PR changes as needed. Prioritize CI repair, dependencies and product priorities. Assess overlap and concrete integration risks between these changes (interfaces, data/migrations, shared behavior and delivery order as applicable); do not repeat the independent code review or introduce style/extra-scope requirements. If a candidate needs actionable work or has an identified unavailable prerequisite, record a concise finding and PR evidence link on its Linear ticket and use its project mapping for the Todo or Blocked transition respectively; human decision blockers also need an explicit escalation and ${this.config.linear.needs_human_label}. Normal pending CI is polled by the coordinator, not a reason to mark Blocked. Do not merge, update/rebase branches, resolve conflicts, or edit code. Conflicts return to Todo for the original Lead. When returning Ready work to Todo, remove the resolved needs-human label so it can resume; retain it only for a new unresolved human question. Do not repeat review based on timestamps or missing local approval records. Return decision done and issueIds in merge order (a subset is permitted), with rationale in summary. Candidate project mappings: ${JSON.stringify(projectStates)}. Candidates: ${JSON.stringify(group.candidates)}`,
+          developerInstructions: common,
+          prompt: renderPrompt("merge-planning", {
+            common,
+            group: group.id,
+            needsHuman: this.config.linear.needs_human_label,
+            projectStates: JSON.stringify(projectStates),
+            candidates: JSON.stringify(group.candidates),
+          }),
           signal,
           onThread: (id) => {
             j.threadId = id;
@@ -2595,12 +2601,13 @@ You are the Merge planning agent for group ${group.id}, separate from the progra
         this.log("maintenance_skipped", { repo: r.id, ...scan });
         return;
       }
+      const common = contract(c, r);
       const result = await this.runner.run({
         threadId: j.threadId,
         cwd: r.path,
         title: `${r.id} · Maintenance · ${scan.direction}`,
-        developerInstructions: contract(c, r),
-        prompt: maintenancePrompt(c, r, scan),
+        developerInstructions: common,
+        prompt: maintenancePrompt(common, c, r, scan),
         ...c.codex.maintenance,
         signal,
         onThread: (id) => {

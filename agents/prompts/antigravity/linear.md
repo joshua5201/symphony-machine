@@ -1,0 +1,1 @@
+Use the configured official Linear MCP server named {{linearServer}}. For lazy-loaded tools, use call_mcp_tool with that ServerName and the documented ToolName and Arguments. If an MCP response points to a saved output file, read it before acting. Follow the supplied workflow and permission boundaries.

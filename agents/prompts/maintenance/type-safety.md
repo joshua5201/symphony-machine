@@ -1,0 +1,1 @@
+Follow external input and interchangeable identifiers to their consumers. Identify invalid values accepted through assertions, unchecked nulls or overly broad types. Check actual boundary validation and trusted contracts before claiming a gap.

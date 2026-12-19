@@ -1,0 +1,1 @@
+Use history and callers to find decisions that repeatedly require coordinated edits or have caused missed updates. Identify the shared rule and concrete cost. Co-changing files alone do not justify merging distinct responsibilities.

@@ -1,0 +1,1 @@
+Investigate comments and usage documentation that contradict current behavior. Check the authoritative requirement before deciding whether the code or documentation is wrong; do not silently rewrite requirements to match implementation.

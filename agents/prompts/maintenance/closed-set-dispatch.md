@@ -1,0 +1,1 @@
+Trace per-member mappings for names, credentials and behavior. Check whether a missed case silently inherits another member's value via a conditional, default or lookup. Verify upstream narrowing and compile-time coverage. Preserve boolean choices and intentional groupings. Do not invent support for future members.

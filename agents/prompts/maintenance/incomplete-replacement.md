@@ -1,0 +1,1 @@
+Investigate old paths, configuration and dependencies left behind by a completed replacement or removed feature. Confirm consumers, dynamic usage and compatibility obligations before declaring anything obsolete.

@@ -1,0 +1,1 @@
+Investigate duplicated sources of truth or stored values that require avoidable synchronization. Check persistence, caching and recovery contracts before concluding that derived state can replace them.
