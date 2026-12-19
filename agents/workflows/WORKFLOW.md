@@ -206,6 +206,14 @@ Lead 在 worker 正常執行時等待完成、checkpoint、阻礙或約定期限
 
 Direct mode 由 Lead 執行同樣的實作責任，不派 worker。完成後仍做 verify。
 
+### 測試取捨
+
+Implementation、Lead 自查與獨立 Code Reviewer 共用以下原則，repo 必跑檢查照常執行。
+
+- 新增或要求補測前，先確認本次改動能透過哪些呼叫或資料流破壞哪項現行行為，以及既有證據漏掉什麼。已有足夠證據就不加測，也不擴大到無關的回歸範圍。
+- 邊界案例依實際可達的觸發條件與後果取捨。略過不可能或機率極低且無具體風險的組合，保留罕見但涉及必要安全、資料完整性或復原保證的驗證。
+- 「不需要」不等於「禁止」。移除功能時一併刪除只服務舊行為的測試與專用 fixture，不改寫成「功能不存在」的斷言。混合案例保留仍有效的部分。只有現行契約明確禁止某行為，或需防止已知缺陷復發等具體風險，才保留或新增相應的否定測試。
+
 ## verify
 
 ### Lead 自查與驗證證據
@@ -254,7 +262,7 @@ Lead 自查與獨立 Reviewer 都要依本輪變更選用下列問題，沿實�
 
 每份 PR 都必須由未參與本次實作的 Code Reviewer 正式審查，包括 Direct。Runner 以獨立 review turn 接手；手動 Execute 由 Lead 依下節派工。Reviewer 不改程式、不 merge；修正與證據補齊交回原 Lead，通常沿用 branch／PR／workpad。
 
-Reviewer 依「設計風險檢查」審查本輪範圍。首輪檢查完整 PR diff、已核准要件及直接受影響的既有 context，涵蓋：
+Reviewer 依「設計風險檢查」與「測試取捨」審查本輪範圍。首輪檢查完整 PR diff、已核准要件及直接受影響的既有 context，涵蓋：
 
 - 要件／功能 correctness、設計與 interface 的一致性。
 - 錯誤處理、恢復及資料一致性。
