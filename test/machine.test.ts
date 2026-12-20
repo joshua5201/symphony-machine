@@ -2626,3 +2626,59 @@ test("an interrupted delegated Lead cannot bypass worker verification across res
   assert.equal(f.codex.runs.length, 0);
   assert.equal(f.linear.issues.get(task.id)?.state, "Blocked");
 });
+
+for (const newer of [false, true]) {
+  test(
+    newer
+      ? "final tool denial cannot block a new PR head"
+      : "manual requeue after the third denial recovers a posted review without publishing again",
+    async (t) => {
+      const { f, task } = await retryReviewFixture(t);
+      for (let index = 0; index < 2; index++) {
+        f.agy.runs[index].finish(reviewPermissionDenied);
+        await f.machine.drain();
+        await f.machine.tick((index + 2) * 1000);
+        await until(() => f.agy.runs.length === index + 2);
+      }
+      const third = f.agy.runs[2];
+      if (newer) f.github.prs.set(1, pr(1, { head: "replacement" }));
+      else f.github.reviews.push(postedReview(third.input));
+      third.finish(reviewPermissionDenied);
+      await f.machine.drain();
+      if (newer) {
+        assert.equal(f.linear.issues.get(task.id)?.state, "In Review");
+        assert.deepEqual(f.linear.updates, []);
+      } else {
+        assert.equal(f.linear.issues.get(task.id)?.state, "Blocked");
+        await f.linear.updateIssue(task.id, {
+          state: "In Review",
+          removeLabels: ["needs-human"],
+        });
+      }
+      f.restart();
+      await f.machine.tick(4000);
+      await until(() => f.agy.runs.length === 4);
+      const resumed = f.agy.runs[3];
+      assert.equal(resumed.input.threadId, "thread-1");
+      if (newer) {
+        assert.match(resumed.input.prompt, /expected head replacement/);
+        assert.notEqual(
+          postedReview(resumed.input).body,
+          postedReview(third.input).body,
+        );
+      } else {
+        assert.equal(resumed.input.reviewPosted, true);
+        resumed.finish({
+          outcome: "completed",
+          result: {
+            decision: "ready_to_merge",
+            prNumber: 1,
+            summary: "Recovered",
+          },
+        });
+        await f.machine.drain();
+        assert.equal(f.linear.issues.get(task.id)?.state, "Ready to merge");
+      }
+    },
+  );
+}

@@ -515,6 +515,7 @@ export class AntigravityRunner {
     let terminal: Record<string, unknown> | undefined;
     let protocolError: string | undefined;
     let permissionDenied = false;
+    let approvalDenied = false;
     let toolFailed = false;
     let authenticationRequired = false;
     let conversationMissing = false;
@@ -536,7 +537,12 @@ export class AntigravityRunner {
       stop();
     };
 
+    // File-system and subprocess errors also say "permission denied".
+    // Only CLI confirmation diagnostics and structured denials justify retry.
+    const confirmationDenied =
+      /\b(?:soft-denying tool confirmation|tool (?:was )?auto-denied)\b/i;
     stderr.on("line", (line) => {
+      approvalDenied ||= confirmationDenied.test(line);
       diagnose(line);
       if (autoUnavailable) stop();
     });
@@ -669,6 +675,7 @@ export class AntigravityRunner {
           return;
         }
         terminal = object(event.result);
+        approvalDenied ||= confirmationDenied.test(string(terminal.error));
         diagnose(string(terminal.error));
       }
     });
@@ -698,15 +705,22 @@ export class AntigravityRunner {
       if (autoUnavailable) return failureResult(autoUnavailableError);
       // Headless agy may report SUCCESS alongside denied_actions. A plain
       // WAITING status alone can be a question for the owner.
-      const denied =
-        permissionDenied ||
-        (Array.isArray(terminal?.denied_actions) &&
-          terminal.denied_actions.length > 0);
-      if (denied || terminal?.status === "WAITING")
+      approvalDenied ||=
+        Array.isArray(terminal?.denied_actions) &&
+        terminal.denied_actions.length > 0;
+      if (
+        approvalDenied ||
+        terminal?.status === "WAITING" ||
+        (!reviewing && permissionDenied)
+      )
         return failureResult(
           "An Antigravity action requires permission or input. Check the host's agy tool permissions.",
-          reviewing && denied ? "permission" : undefined,
+          reviewing && approvalDenied ? "permission" : undefined,
           "blocked",
+        );
+      if (permissionDenied)
+        return failureResult(
+          "An Antigravity operation failed with a permission error",
         );
       if (spawnFailed)
         return failureResult(

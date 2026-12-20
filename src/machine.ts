@@ -1677,7 +1677,7 @@ export class Machine {
             ? (JSON.parse(j.fingerprint) as string[])
             : [];
         if (
-          j.status === "waiting" &&
+          (j.status === "waiting" || j.status === "blocked") &&
           j.reviewRetry &&
           j.reviewAttempt &&
           j.prNumber === number &&
@@ -1686,6 +1686,8 @@ export class Machine {
           previousDescription === issue.description &&
           !issue.labels.includes(newSessionLabel)
         ) {
+          // An owner requeue renews the budget, not the publication identity.
+          if (j.status === "blocked") j.reviewRetry.denials = 0;
           const prefix = `[symphony-review ${j.reviewAttempt} `;
           const attemptReviews = context.reviews.filter((review) =>
             review.body.includes(prefix),
@@ -1714,6 +1716,22 @@ export class Machine {
         string,
         string,
       ];
+      const deliveryChanged = (current: PrInfo, latestIssue: LinearIssue) =>
+        current.state !== "OPEN" ||
+        current.base !== r.branch ||
+        current.draft ||
+        !prChecksReady(current) ||
+        current.head !== head ||
+        latestIssue.description !== description ||
+        latestIssue.title !== title ||
+        latestIssue.state !== r.states.review ||
+        this.skipIssue(latestIssue) ||
+        (j.reviewRetry &&
+          this.reviewNumber(
+            r,
+            latestIssue,
+            this.job(r.id, issue.id, "execution"),
+          ) !== number);
       this.launch(
         j,
         async (signal) => {
@@ -1766,11 +1784,23 @@ export class Machine {
             j.threadId === response.threadId
           ) {
             const retained = (j.reviewRetry ??= { denials: 0 });
-            if (++retained.denials > maxReviewPermissionRetries)
+            if (++retained.denials > maxReviewPermissionRetries) {
+              const current = await git.pr(number);
+              const latest = await this.linear.getIssue(issue.id);
+              // An obsolete denial must not block the replacement delivery.
+              if (
+                deliveryChanged(current, latest) ||
+                latest.labels.includes(newSessionLabel)
+              ) {
+                j.status = "waiting";
+                this.saveAgentResult(j);
+                return;
+              }
               throw new JobFailure(
                 response.error ?? "Tool approval denied",
                 "permission",
               );
+            }
             j.status = "waiting";
             j.summary = response.error;
             this.saveAgentResult(j);
@@ -1793,23 +1823,7 @@ export class Machine {
           const current = await git.pr(number);
           const reviewedContext = await git.reviewContext(number);
           const latestIssue = await this.linear.getIssue(issue.id);
-          if (
-            current.state !== "OPEN" ||
-            current.base !== r.branch ||
-            current.draft ||
-            !prChecksReady(current) ||
-            current.head !== head ||
-            latestIssue.description !== description ||
-            latestIssue.title !== title ||
-            latestIssue.state !== r.states.review ||
-            this.skipIssue(latestIssue) ||
-            (j.reviewRetry &&
-              this.reviewNumber(
-                r,
-                latestIssue,
-                this.job(r.id, issue.id, "execution"),
-              ) !== number)
-          ) {
+          if (deliveryChanged(current, latestIssue)) {
             j.fingerprint = undefined;
             this.saveAgentResult(j);
             return;

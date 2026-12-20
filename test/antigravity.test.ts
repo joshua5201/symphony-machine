@@ -604,3 +604,30 @@ test("review handoff after a verified post denies another gh pr review", async (
   assert.ok(allow.includes("command(gh pr view)"));
   assert.ok(deny.includes("mcp(official-linear/save_issue)"));
 });
+
+test("review retries distinguish CLI confirmation diagnostics from file errors", async (t) => {
+  const io = await fixture(t, {
+    events: [
+      {
+        event: "step_update",
+        step_update: {
+          step_type: "tool",
+          state: "ERROR",
+          tool_name: "run_command",
+          tool_info: { output: "gh: open review.md: permission denied" },
+        },
+      },
+    ],
+    result: { status: "ERROR", denied_actions: [] },
+  });
+  const failed = await io.runner.run({ ...io.input, role: "review" });
+  assert.equal(failed.outcome, "failed");
+  assert.equal(failed.failure, undefined);
+  const cli = await fixture(t, {
+    stderr: 'Print mode: soft-denying tool confirmation "Bash" at step 50',
+    result: false,
+  });
+  const denied = await cli.runner.run({ ...cli.input, role: "review" });
+  assert.equal(denied.outcome, "blocked");
+  assert.equal(denied.failure, "permission");
+});
