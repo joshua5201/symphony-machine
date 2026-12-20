@@ -255,10 +255,7 @@ async function main() {
       await linear.updateIssue(job.issueId, {
         state: job.role === "execution" ? repo.states.todo : repo.states.review,
       });
-      job.status = "waiting";
-      job.fingerprint = undefined;
-      job.transientRetryAt = undefined;
-      store.save(job);
+      store.requestRetry(job);
       console.log(`Retry requested for ${identifier}`);
     } finally {
       await linear.close();

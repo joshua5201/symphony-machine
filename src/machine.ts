@@ -1785,8 +1785,18 @@ export class Machine {
           ) {
             const retained = (j.reviewRetry ??= { denials: 0 });
             if (++retained.denials > maxReviewPermissionRetries) {
-              const current = await git.pr(number);
-              const latest = await this.linear.getIssue(issue.id);
+              let current: PrInfo;
+              let latest: LinearIssue;
+              try {
+                current = await git.pr(number);
+                latest = await this.linear.getIssue(issue.id);
+              } catch (error) {
+                // Let the next successful poll validate the exhausted attempt.
+                j.status = "waiting";
+                this.saveAgentResult(j);
+                if (error instanceof SharedAuthError) throw error;
+                return;
+              }
               // An obsolete denial must not block the replacement delivery.
               if (
                 deliveryChanged(current, latest) ||

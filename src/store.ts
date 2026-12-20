@@ -70,6 +70,14 @@ export class Store {
       }[]
     ).map((x) => JSON.parse(x.data));
   }
+  requestRetry(job: Job) {
+    job.status = "waiting";
+    // Retain the delivery identity so a published COMMENT can be recovered.
+    if (job.role === "review" && job.reviewRetry) job.reviewRetry.denials = 0;
+    else job.fingerprint = undefined;
+    job.transientRetryAt = undefined;
+    this.save(job);
+  }
   save(job: Job) {
     job.updatedAt = new Date().toISOString();
     this.db
