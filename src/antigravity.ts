@@ -19,19 +19,20 @@ import {
 import { SharedAuthError } from "./recovery.js";
 
 const execute = promisify(execFile);
+export const postedReviewDecisions = [
+  "ready_to_merge",
+  "needs_changes",
+  "needs_human",
+  "blocked",
+  "blocked_human",
+] as const;
 const reviewSchema = {
   ...outputSchema,
   properties: {
     ...outputSchema.properties,
     decision: {
       type: "string",
-      enum: [
-        "ready_to_merge",
-        "needs_changes",
-        "needs_human",
-        "blocked",
-        "blocked_human",
-      ],
+      enum: postedReviewDecisions,
     },
   },
 };
@@ -107,6 +108,7 @@ const reviewDeniedLinearWrites = [
   "update_issue",
   "update_comment",
 ];
+const githubReview = "command(gh pr review)";
 const githubReads = [
   "pr view",
   "pr diff",
@@ -405,12 +407,13 @@ export class AntigravityRunner {
                 : [...linearReads, "save_comment", "save_issue"],
             ),
             ...githubReads.map((operation) => `command(gh ${operation})`),
-            ...(reviewing ? ["command(gh pr review --comment)"] : []),
+            ...(reviewing && !input.reviewPosted ? [githubReview] : []),
           ],
           ...(planning || reviewing
             ? {
                 deny: [
                   ...(planning?.deny ?? []),
+                  ...(reviewing && input.reviewPosted ? [githubReview] : []),
                   ...(reviewing
                     ? linearPermissions(reviewDeniedLinearWrites)
                     : []),
@@ -443,7 +446,9 @@ export class AntigravityRunner {
       input.developerInstructions,
       planning ? renderPrompt("antigravity/planning") : undefined,
       renderPrompt("antigravity/linear", { linearServer: this.linearServer }),
-      reviewing ? renderPrompt("antigravity/review") : undefined,
+      reviewing && !input.reviewPosted
+        ? renderPrompt("antigravity/review")
+        : undefined,
       ...(input.skills?.map(({ name, path }) =>
         renderPrompt("antigravity/skill", { name, path }),
       ) ?? []),
@@ -691,15 +696,16 @@ export class AntigravityRunner {
         );
       if (protocolError) return failureResult(protocolError);
       if (autoUnavailable) return failureResult(autoUnavailableError);
-      if (
+      // Headless agy may report SUCCESS alongside denied_actions. A plain
+      // WAITING status alone can be a question for the owner.
+      const denied =
         permissionDenied ||
         (Array.isArray(terminal?.denied_actions) &&
-          terminal.denied_actions.length > 0) ||
-        terminal?.status === "WAITING"
-      )
+          terminal.denied_actions.length > 0);
+      if (denied || terminal?.status === "WAITING")
         return failureResult(
           "An Antigravity action requires permission or input. Check the host's agy tool permissions.",
-          undefined,
+          reviewing && denied ? "permission" : undefined,
           "blocked",
         );
       if (spawnFailed)

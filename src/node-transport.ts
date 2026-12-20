@@ -48,7 +48,9 @@ const runResult = z.object({
     .optional(),
   text: z.string().optional(),
   error: z.string().optional(),
-  failure: z.enum(["auth", "transient", "missing-thread"]).optional(),
+  failure: z
+    .enum(["auth", "transient", "missing-thread", "permission"])
+    .optional(),
 });
 const repo = {
   repoId: nodeId,
@@ -57,6 +59,7 @@ const repo = {
 };
 const runInput = z.object({
   jobId: z.string().optional(),
+  reviewPosted: z.boolean().optional(),
   provider: z.enum(["codex", "antigravity"]).optional(),
   role: z.enum(["execution", "review", "merge"]).optional(),
   threadId: z.string().optional(),

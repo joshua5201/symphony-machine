@@ -2229,7 +2229,7 @@ test("a rejected Auto preflight keeps the project on its chosen reviewer and nev
   assert.match(review.summary!, /Auto mode is unavailable/);
 });
 
-function postedReview(input: RunInput): PrReview {
+function postedReview(input: Pick<RunInput, "prompt">): PrReview {
   const marker = input.prompt.match(
     /\[symphony-review [a-f0-9-]+ DECISION\]/,
   )?.[0];
@@ -2244,6 +2244,289 @@ function postedReview(input: RunInput): PrReview {
     submittedAt: new Date().toISOString(),
   };
 }
+
+const reviewPermissionDenied = {
+  outcome: "blocked",
+  failure: "permission",
+  error: "Antigravity tool approval denied",
+} as const;
+
+async function retryReviewFixture(t: TestContext, nodes?: FakeNodes) {
+  const task = issue(1, { state: "In Review", prUrls: [pr(1).url] });
+  const f = await fixture(t, [task], [], nodes);
+  const repo = f.config.repositories[0];
+  repo.agents = { review: neon };
+  if (nodes) repo.nodes = { review: "worker" };
+  f.github.prs.set(1, pr(1));
+  await f.machine.tick(1_000);
+  await until(() => (nodes?.runs ?? f.agy.runs).length === 1);
+  return { f, task };
+}
+
+test("Antigravity review retries twice under the original session and marker after pause and restart", async (t) => {
+  const { f, task } = await retryReviewFixture(t);
+  const first = f.agy.runs[0];
+  const review = postedReview(first.input);
+  first.finish(reviewPermissionDenied);
+  await f.machine.drain();
+  assert.equal(f.linear.issues.get(task.id)?.state, "In Review");
+  assert.deepEqual(f.linear.updates, []);
+  await f.machine.tick(1_500);
+  assert.equal(f.agy.runs.length, 1, "wait for the normal review poll");
+
+  f.machine.setPaused("demo", true);
+  await f.machine.tick(2_000);
+  assert.equal(f.agy.runs.length, 1);
+  f.machine.setPaused("demo", false);
+  await f.machine.tick(3_000);
+  await until(() => f.agy.runs.length === 2);
+  const second = f.agy.runs[1];
+  assert.equal(second.input.threadId, "thread-1");
+  assert.equal(postedReview(second.input).body, review.body);
+  assert.match(second.input.prompt, /Continue the saved Antigravity review/);
+  second.finish(reviewPermissionDenied);
+  await f.machine.drain();
+
+  f.config.repositories[0].agents = undefined;
+  f.restart();
+  await f.machine.tick(4_000);
+  await until(() => f.agy.runs.length === 3);
+  const third = f.agy.runs[2];
+  assert.equal(third.input.threadId, "thread-1");
+  assert.equal(third.input.model, neon.model);
+  assert.equal(f.codex.runs.length, 0);
+  assert.equal(postedReview(third.input).body, review.body);
+  f.github.reviews.push(review);
+  third.finish({
+    outcome: "completed",
+    result: { decision: "ready_to_merge", summary: "reviewed", prNumber: 1 },
+  });
+  await f.machine.drain();
+  assert.equal(f.linear.issues.get(task.id)?.state, "Ready to merge");
+});
+
+test("three Antigravity tool approval denials exhaust the budget across restart", async (t) => {
+  const { f, task } = await retryReviewFixture(t);
+  for (let index = 0; index < 3; index++) {
+    if (index) {
+      f.restart();
+      await f.machine.tick((index + 1) * 1_000);
+      await until(() => f.agy.runs.length === index + 1);
+    }
+    f.agy.runs[index].finish(reviewPermissionDenied);
+    await f.machine.drain();
+  }
+  f.restart();
+  await f.machine.tick(4_000);
+  assert.equal(f.agy.runs.length, 3);
+  assert.equal(f.linear.issues.get(task.id)?.state, "Blocked");
+  assert.deepEqual(f.linear.issues.get(task.id)?.labels, ["needs-human"]);
+  assert.match(
+    f.linear.comments[0].body,
+    /denied tool approval again after two retries/,
+  );
+});
+
+for (const decision of [
+  "ready_to_merge",
+  "blocked_human",
+  "different result",
+  "wrong head",
+  "unexpected marker",
+] as const) {
+  test(`Antigravity permission retry with existing review evidence: ${decision}`, async (t) => {
+    const { f, task } = await retryReviewFixture(t);
+    const first = f.agy.runs[0];
+    const review = postedReview(first.input);
+    if (decision === "blocked_human" || decision === "unexpected marker")
+      review.body = review.body.replace(
+        "ready_to_merge",
+        decision === "blocked_human" ? decision : "unexpected",
+      );
+    if (decision === "wrong head") review.commitId = "old-head";
+    f.github.reviews.push(review);
+    first.finish(reviewPermissionDenied);
+    await f.machine.drain();
+    await f.machine.tick(2_000);
+    if (decision === "wrong head" || decision === "unexpected marker") {
+      await f.machine.drain();
+      assert.equal(
+        f.agy.runs.length,
+        1,
+        "ambiguous evidence never allows republishing",
+      );
+      assert.equal(f.linear.issues.get(task.id)?.state, "Blocked");
+      return;
+    }
+    await until(() => f.agy.runs.length === 2);
+    const { input, finish } = f.agy.runs[1];
+    assert.equal(input.reviewPosted, true);
+    assert.equal(input.threadId, "thread-1");
+    assert.match(input.prompt, /return only the structured result/);
+    assert.doesNotMatch(input.prompt, /DECISION\]/);
+    finish({
+      outcome: "completed",
+      result: {
+        decision: decision === "ready_to_merge" ? decision : "blocked",
+        humanDecision: decision !== "ready_to_merge",
+        summary: "Saved evidence",
+        prNumber: 1,
+      },
+    });
+    await f.machine.drain();
+    const latest = f.linear.issues.get(task.id)!;
+    assert.equal(
+      latest.state,
+      decision === "ready_to_merge" ? "Ready to merge" : "Blocked",
+    );
+    assert.deepEqual(
+      latest.labels,
+      decision === "blocked_human" ? ["needs-human"] : [],
+    );
+  });
+}
+
+test("Antigravity approval retry waits for the new head checks and starts a new review attempt", async (t) => {
+  const { f, task } = await retryReviewFixture(t);
+  const first = f.agy.runs[0];
+  const oldReview = postedReview(first.input);
+  f.github.reviews.push(oldReview);
+  first.finish(reviewPermissionDenied);
+  await f.machine.drain();
+
+  f.github.prs.set(1, pr(1, { head: "head-updated", checks: "pending" }));
+  await f.machine.tick(2_000);
+  assert.equal(f.agy.runs.length, 1);
+  f.github.prs.get(1)!.checks = "success";
+  await f.machine.tick(3_000);
+  await until(() => f.agy.runs.length === 2);
+  const { input, finish } = f.agy.runs[1];
+  assert.equal(input.threadId, "thread-1");
+  assert.match(input.prompt, /expected head head-updated/);
+  assert.doesNotMatch(input.prompt, /Continue the saved Antigravity review/);
+  assert.notEqual(postedReview(input).body, oldReview.body);
+  assert.equal(input.reviewPosted, undefined);
+  finish({
+    outcome: "completed",
+    result: {
+      decision: "ready_to_merge",
+      summary: "stale review",
+      prNumber: 1,
+    },
+  });
+  await f.machine.drain();
+  assert.equal(f.linear.issues.get(task.id)?.state, "Blocked");
+});
+
+test("Antigravity retry cannot hand off a PR that Linear replaced during the run", async (t) => {
+  const { f, task } = await retryReviewFixture(t);
+  const first = f.agy.runs[0];
+  f.github.reviews.push(postedReview(first.input));
+  first.finish(reviewPermissionDenied);
+  await f.machine.drain();
+  await f.machine.tick(2_000);
+  await until(() => f.agy.runs.length === 2);
+
+  f.linear.issues.get(task.id)!.prUrls = [pr(2).url];
+  f.agy.runs[1].finish({
+    outcome: "completed",
+    result: { decision: "ready_to_merge", summary: "reviewed", prNumber: 1 },
+  });
+  await f.machine.drain();
+  assert.equal(f.linear.issues.get(task.id)?.state, "In Review");
+  assert.deepEqual(f.linear.updates, []);
+});
+
+for (const blocker of ["owner input", "external prerequisite"] as const) {
+  test(`Antigravity does not retry a review for ${blocker}`, async (t) => {
+    const { f, task } = await retryReviewFixture(t);
+    if (blocker === "owner input") {
+      f.agy.runs[0].finish({
+        outcome: "blocked",
+        error: "The reviewer asked the owner a question",
+      });
+    } else {
+      f.agy.runs[0].finish({
+        outcome: "completed",
+        result: {
+          decision: "blocked",
+          summary: "Device unavailable",
+          prNumber: 1,
+        },
+      });
+    }
+    await f.machine.drain();
+    await f.machine.tick(2_000);
+    assert.equal(f.agy.runs.length, 1);
+    assert.equal(f.linear.issues.get(task.id)?.state, "Blocked");
+    assert.deepEqual(
+      f.linear.issues.get(task.id)?.labels,
+      blocker === "external prerequisite" ? [] : ["needs-human"],
+    );
+  });
+}
+
+test("Antigravity permission denial without a saved conversation blocks without retry", async (t) => {
+  const task = issue(1, { state: "In Review", prUrls: [pr(1).url] });
+  const f = await fixture(t, [task]);
+  f.config.repositories[0].agents = { review: neon };
+  f.github.prs.set(1, pr(1));
+  const run = t.mock.method(f.agy, "run", async () => ({
+    ...reviewPermissionDenied,
+    threadId: "",
+  }));
+  await f.machine.tick(1_000);
+  await f.machine.drain();
+  await f.machine.tick(2_000);
+  assert.equal(run.mock.callCount(), 1);
+  assert.equal(f.store.jobs()[0].threadId, undefined);
+  assert.equal(f.linear.issues.get(task.id)?.state, "Blocked");
+  assert.deepEqual(f.linear.issues.get(task.id)?.labels, ["needs-human"]);
+});
+
+test("worker reconnect reconciles permission denial and resumes the same posted review", async (t) => {
+  const nodes = new FakeNodes();
+  const { f, task } = await retryReviewFixture(t, nodes);
+  const first = nodes.runs[0];
+  nodes.disconnect("worker");
+  await f.machine.drain();
+  f.github.reviews.push(postedReview(first.command.input));
+  nodes.finish(first.id, reviewPermissionDenied);
+  f.restart();
+  nodes.offline.delete("worker");
+  await f.machine.tick(2_000);
+  await f.machine.drain();
+  assert.equal(
+    nodes.runs.length,
+    1,
+    "reconnect only retrieved the original result",
+  );
+  assert.equal(
+    nodes.hasCommand("worker", first.id),
+    false,
+    "denial was acknowledged",
+  );
+  assert.deepEqual(f.linear.updates, []);
+
+  await f.machine.tick(3_000);
+  await until(() => nodes.runs.length === 2);
+  const second = nodes.runs[1];
+  assert.equal(second.command.input.reviewPosted, true);
+  assert.equal(second.command.input.threadId, `thread-${first.id}`);
+  assert.equal(second.command.input.model, neon.model);
+  nodes.disconnect("worker");
+  await f.machine.drain();
+  nodes.finish(second.id, {
+    outcome: "completed",
+    result: { decision: "ready_to_merge", summary: "recovered", prNumber: 1 },
+  });
+  f.restart();
+  nodes.offline.delete("worker");
+  await f.machine.tick(4_000);
+  await f.machine.drain();
+  assert.equal(nodes.runs.length, 2);
+  assert.equal(f.linear.issues.get(task.id)?.state, "Ready to merge");
+});
 
 for (const scenario of [
   "missing",

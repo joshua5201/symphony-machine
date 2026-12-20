@@ -19,6 +19,7 @@ export interface AgentResult {
 export interface RunInput {
   jobId?: string;
   workflowPath?: string;
+  reviewPosted?: boolean;
   threadId?: string;
   title?: string;
   provider?: "codex" | "antigravity";
@@ -44,7 +45,7 @@ export interface RunResult {
   result?: AgentResult;
   text?: string;
   error?: string;
-  failure?: "auth" | "transient" | "missing-thread";
+  failure?: "auth" | "transient" | "missing-thread" | "permission";
 }
 
 const decisions = [
