@@ -1,1 +1,2 @@
-Use Linear for read-only context. Publish the review through GitHub. For a COMMENT review use gh pr review --comment with the pull request argument after --comment.
+Read Linear through the configured MCP. Leave all Linear changes to the coordinator. For GitHub reads use gh pr view, gh pr diff, gh pr checks, gh pr list, gh run view or gh run list with --repo OWNER/REPO.
+Publish only a COMMENT review on the assigned PR. Use gh pr review --comment NUMBER --repo OWNER/REPO --body-file FILE with the current attempt marker in the body. Never use --approve (-a) or --request-changes (-r). Check for an existing review with this attempt marker on the assigned head before posting. If already posted, return its decision and link without posting again.

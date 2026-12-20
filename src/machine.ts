@@ -7,9 +7,13 @@ import {
   prChecksReady,
   type PrCiInitialized,
   type PrInfo,
+  type PrReview,
   type TargetHealth,
 } from "./github.js";
-import type { AntigravityRunner } from "./antigravity.js";
+import {
+  postedReviewDecisions,
+  type AntigravityRunner,
+} from "./antigravity.js";
 import { CodexRunner, type RunInput, type RunResult } from "./codex.js";
 import type { LinearClient, LinearIssue } from "./linear.js";
 import { Store, type AuthHold, type Job } from "./store.js";
@@ -97,6 +101,24 @@ function agentFailure(response: RunResult, fallback: string): Error {
   );
 }
 const requestReview = "SYMPHONY_REQUEST_REVIEW";
+const maxReviewPermissionRetries = 2;
+function hasPostedReview(
+  reviews: PrReview[],
+  head: string,
+  attempt: string | undefined,
+  decision: string,
+) {
+  const marker = `[symphony-review ${attempt} ${decision}]`;
+  return (
+    !!attempt &&
+    reviews.some(
+      (review) =>
+        review.commitId === head &&
+        review.state === "COMMENTED" &&
+        review.body.includes(marker),
+    )
+  );
+}
 export type Log = (event: string, details?: unknown) => void;
 // These arguments are displayed for manual copying, never executed by the runner.
 const shellArgument = (value: string) =>
@@ -279,7 +301,11 @@ export class Machine {
       input.prompt +=
         "\n" + renderPrompt("antigravity/github", { github: r.github });
     }
-    if (stage === "review" && route.provider === "antigravity") {
+    if (
+      stage === "review" &&
+      route.provider === "antigravity" &&
+      !input.reviewPosted
+    ) {
       input.prompt +=
         "\n" +
         renderPrompt("antigravity/review-handoff", {
@@ -781,7 +807,8 @@ export class Machine {
     for (const j of this.store.jobs())
       if (j.status === "running") {
         j.status = "waiting";
-        if (j.role === "review" && !j.nodeOperation) j.fingerprint = undefined;
+        if (j.role === "review" && !j.nodeOperation && !j.reviewRetry)
+          j.fingerprint = undefined;
         this.store.save(j);
       }
     this.log("recovered", { jobs: this.store.jobs().length });
@@ -1205,14 +1232,17 @@ export class Machine {
       j.route?.provider === "antigravity" ? "Antigravity" : "Codex";
     const phase = review ? "Independent review" : "Execution";
     const queue = review ? r.states.review : r.states.todo;
+    const needsHuman = kind === "human-input" || kind === "permission";
     const reason =
       kind === "missing-thread"
         ? `The saved ${provider} session could not be loaded. Add \`${newSessionLabel}\` to start a fresh session.`
         : kind === "transient"
           ? `The ${provider} connection failed again after one retry. Check connectivity before requeuing.`
-          : kind === "human-input"
-            ? `The unattended session requested human input. Check the saved session and record the decision before clearing \`${this.config.linear.needs_human_label}\`.`
-            : "The agent did not complete this attempt. Check the runner diagnostics and saved session for the failure.";
+          : kind === "permission"
+            ? `The Antigravity session was denied tool approval again after two retries. Check the saved session and resolve the permission before clearing \`${this.config.linear.needs_human_label}\`.`
+            : kind === "human-input"
+              ? `The unattended session requested human input. Check the saved session and record the decision before clearing \`${this.config.linear.needs_human_label}\`.`
+              : "The agent did not complete this attempt. Check the runner diagnostics and saved session for the failure.";
     const pr = j.prNumber
       ? ` PR: https://github.com/${r.github}/pull/${j.prNumber}.`
       : "";
@@ -1227,10 +1257,9 @@ export class Machine {
           : j.awaitingWorkerProof
             ? [queue, r.states.in_progress, r.states.review]
             : [queue, r.states.in_progress],
-        addLabels:
-          kind === "human-input"
-            ? [this.config.linear.needs_human_label]
-            : undefined,
+        addLabels: needsHuman
+          ? [this.config.linear.needs_human_label]
+          : undefined,
         comment: `${phase} stopped. ${reason}${pr} When resolved, move this issue to **${queue}** to continue.`,
       });
     });
@@ -1527,6 +1556,18 @@ export class Machine {
       throw error;
     }
   }
+  private reviewNumber(r: Repo, issue: LinearIssue, execution?: Job) {
+    const own = issue.prUrls
+      .map((url) =>
+        url.match(
+          new RegExp(
+            `^https://github\\.com/${r.github.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}/pull/(\\d+)`,
+          ),
+        ),
+      )
+      .find(Boolean);
+    return execution?.prNumber ?? (own ? Number(own[1]) : undefined);
+  }
   private async reviews(r: Repo, now: number) {
     if (this.dispatchStopped(r.id)) return;
     const issues = await this.linear.listIssues({
@@ -1549,7 +1590,8 @@ export class Machine {
       const execution = this.job(r.id, issue.id, "execution");
       if (
         !pending &&
-        (this.skipIssue(issue) ||
+        (issue.state !== r.states.review ||
+          this.skipIssue(issue) ||
           this.pendingTicketRecovery(issue.id) ||
           (execution &&
             (this.active.has(execution.id) ||
@@ -1568,18 +1610,9 @@ export class Machine {
         });
         continue;
       }
-      const own = issue.prUrls
-        .map((u) =>
-          u.match(
-            new RegExp(
-              `^https://github\\.com/${r.github.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}/pull/(\\d+)`,
-            ),
-          ),
-        )
-        .find(Boolean);
       const number = pending
         ? old.prNumber
-        : (execution?.prNumber ?? (own ? Number(own[1]) : undefined));
+        : this.reviewNumber(r, issue, execution);
       if (!number) {
         if (execution?.workspace)
           this.sync({
@@ -1593,6 +1626,7 @@ export class Machine {
       }
       const git = this.github(r);
       const j = old ?? this.create(r, issue, "review");
+      let inconsistentReview = false;
       if (!pending) {
         if (old?.transientRetryAt && now < old.transientRetryAt) continue;
         const pr = await git.pr(number);
@@ -1638,8 +1672,41 @@ export class Machine {
           // Pending/missing CI is polled by code, not an agent-level blocker.
           continue;
         }
+        const [, previousTitle, previousDescription] =
+          j.reviewRetry && j.fingerprint
+            ? (JSON.parse(j.fingerprint) as string[])
+            : [];
+        if (
+          (j.status === "waiting" || j.status === "blocked") &&
+          j.reviewRetry &&
+          j.reviewAttempt &&
+          j.prNumber === number &&
+          j.head === pr.head &&
+          previousTitle === issue.title &&
+          previousDescription === issue.description &&
+          !issue.labels.includes(newSessionLabel)
+        ) {
+          // An owner requeue renews the budget, not the publication identity.
+          if (j.status === "blocked") j.reviewRetry.denials = 0;
+          const prefix = `[symphony-review ${j.reviewAttempt} `;
+          const attemptReviews = context.reviews.filter((review) =>
+            review.body.includes(prefix),
+          );
+          const [posted, conflict] = postedReviewDecisions.filter((decision) =>
+            hasPostedReview(attemptReviews, pr.head, j.reviewAttempt, decision),
+          );
+          inconsistentReview = !!(
+            conflict ||
+            (!posted && attemptReviews.length) ||
+            (j.reviewRetry.postedDecision &&
+              j.reviewRetry.postedDecision !== posted)
+          );
+          j.reviewRetry.postedDecision ??= posted;
+        } else {
+          j.reviewAttempt = randomUUID();
+          j.reviewRetry = undefined;
+        }
         j.fingerprint = fingerprint;
-        j.reviewAttempt = randomUUID();
         j.prNumber = number;
         j.head = pr.head;
       }
@@ -1649,20 +1716,103 @@ export class Machine {
         string,
         string,
       ];
+      const deliveryChanged = (current: PrInfo, latestIssue: LinearIssue) =>
+        current.state !== "OPEN" ||
+        current.base !== r.branch ||
+        current.draft ||
+        !prChecksReady(current) ||
+        current.head !== head ||
+        latestIssue.description !== description ||
+        latestIssue.title !== title ||
+        latestIssue.state !== r.states.review ||
+        this.skipIssue(latestIssue) ||
+        (j.reviewRetry &&
+          this.reviewNumber(
+            r,
+            latestIssue,
+            this.job(r.id, issue.id, "execution"),
+          ) !== number);
       this.launch(
         j,
         async (signal) => {
+          if ((j.reviewRetry?.denials ?? 0) > maxReviewPermissionRetries)
+            throw new JobFailure(
+              "Antigravity review permission retries exhausted",
+              "permission",
+            );
+          if (inconsistentReview)
+            throw new JobFailure(
+              "GitHub COMMENT review evidence changed or conflicts for the current attempt",
+            );
           const common = contract(this.config, r);
+          const postedDecision = j.reviewRetry?.postedDecision;
+          const prompt = [
+            postedDecision
+              ? undefined
+              : reviewPrompt(common, issue, number, head, j.reviewedHead),
+            j.reviewRetry
+              ? renderPrompt("antigravity/retry", {
+                  identifier: issue.identifier,
+                  pr: number,
+                  head,
+                  attempt: j.reviewAttempt,
+                  decision: postedDecision ?? "none",
+                })
+              : undefined,
+          ]
+            .filter(Boolean)
+            .join("\n");
           const response = await this.runTicket(r, j, issue, {
             title: `${issue.identifier} · Review`,
             cwd: r.path,
             developerInstructions: common,
-            prompt: reviewPrompt(common, issue, number, head, j.reviewedHead),
+            prompt,
+            ...(postedDecision ? { reviewPosted: true } : {}),
             signal,
           });
           if (response.outcome === "interrupted") {
             j.status = "waiting";
-            j.fingerprint = undefined;
+            if (!j.reviewRetry) j.fingerprint = undefined;
+            this.saveAgentResult(j);
+            return;
+          }
+          if (
+            response.outcome === "blocked" &&
+            response.failure === "permission" &&
+            j.route?.provider === "antigravity" &&
+            j.threadId &&
+            j.threadId === response.threadId
+          ) {
+            const retained = (j.reviewRetry ??= { denials: 0 });
+            if (++retained.denials > maxReviewPermissionRetries) {
+              let current: PrInfo;
+              let latest: LinearIssue;
+              try {
+                current = await git.pr(number);
+                latest = await this.linear.getIssue(issue.id);
+              } catch (error) {
+                // Let the next successful poll validate the exhausted attempt.
+                j.status = "waiting";
+                this.saveAgentResult(j);
+                if (error instanceof SharedAuthError) throw error;
+                return;
+              }
+              // An obsolete denial must not block the replacement delivery.
+              if (
+                deliveryChanged(current, latest) ||
+                latest.labels.includes(newSessionLabel)
+              ) {
+                j.status = "waiting";
+                this.saveAgentResult(j);
+                return;
+              }
+              throw new JobFailure(
+                response.error ?? "Tool approval denied",
+                "permission",
+              );
+            }
+            j.status = "waiting";
+            j.summary = response.error;
             this.saveAgentResult(j);
             return;
           }
@@ -1683,39 +1833,33 @@ export class Machine {
           const current = await git.pr(number);
           const reviewedContext = await git.reviewContext(number);
           const latestIssue = await this.linear.getIssue(issue.id);
-          if (
-            current.state !== "OPEN" ||
-            current.base !== r.branch ||
-            current.draft ||
-            !prChecksReady(current) ||
-            current.head !== head ||
-            latestIssue.description !== description ||
-            latestIssue.title !== title ||
-            latestIssue.state !== r.states.review ||
-            this.skipIssue(latestIssue)
-          ) {
+          if (deliveryChanged(current, latestIssue)) {
             j.fingerprint = undefined;
             this.saveAgentResult(j);
             return;
           }
+          const decision =
+            result.decision === "blocked" && result.humanDecision
+              ? "blocked_human"
+              : result.decision;
+          if (postedDecision && decision !== postedDecision)
+            throw new JobFailure(
+              "Reviewer result conflicts with the posted GitHub COMMENT review decision",
+            );
           if (
             j.route?.provider === "antigravity" &&
-            result.decision !== "blocked"
-          ) {
-            const marker = `[symphony-review ${j.reviewAttempt} ${result.decision}]`;
-            if (
-              !j.reviewAttempt ||
-              !reviewedContext.reviews.some(
-                (review) =>
-                  review.commitId === head &&
-                  review.state === "COMMENTED" &&
-                  review.body.includes(marker),
-              )
+            (result.decision !== "blocked" || postedDecision) &&
+            !hasPostedReview(
+              reviewedContext.reviews,
+              head,
+              j.reviewAttempt,
+              decision,
             )
-              throw new JobFailure(
-                "Missing GitHub COMMENT review for the current attempt, decision and PR head",
-              );
-          }
+          )
+            throw new JobFailure(
+              "Missing GitHub COMMENT review for the current attempt, decision and PR head",
+            );
+          j.reviewRetry = undefined;
           if (result.decision !== "blocked") j.reviewedHead = head;
           j.fingerprint = JSON.stringify([
             current.head,

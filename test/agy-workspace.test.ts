@@ -80,12 +80,13 @@ if (args.includes("--print=/model")) {
       settings.permissions.deny.includes(`write_file(${canonicalCheckout})`),
     );
     assert.ok(settings.permissions.allow.includes("command(gh pr view)"));
-    assert.ok(
-      settings.permissions.allow.includes(
-        role === "review"
-          ? "command(gh pr review --comment)"
-          : "mcp(linear/save_issue)",
-      ),
+    assert.equal(
+      settings.permissions.allow.includes("command(gh pr review)"),
+      role === "review",
+    );
+    assert.equal(
+      settings.permissions.allow.includes("mcp(linear/save_issue)"),
+      role === "merge",
     );
     await assert.rejects(stat(cwd), { code: "ENOENT" });
     assert.ok((await stat(checkout)).isDirectory());

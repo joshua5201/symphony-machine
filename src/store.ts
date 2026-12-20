@@ -1,3 +1,4 @@
+import type { postedReviewDecisions } from "./antigravity.js";
 import { DatabaseSync } from "node:sqlite";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
@@ -38,6 +39,11 @@ export type Job = {
   // Last completed independent PR review; discussion remains on GitHub.
   reviewedHead?: string;
   reviewAttempt?: string;
+  // Permission denials belong to this review attempt, including node recovery.
+  reviewRetry?: {
+    denials: number;
+    postedDecision?: (typeof postedReviewDecisions)[number];
+  };
   // Persist before launching a delegated Lead, including across node reconnect.
   awaitingWorkerProof?: boolean;
   fingerprint?: string;
@@ -63,6 +69,14 @@ export class Store {
         data: string;
       }[]
     ).map((x) => JSON.parse(x.data));
+  }
+  requestRetry(job: Job) {
+    job.status = "waiting";
+    // Retain the delivery identity so a published COMMENT can be recovered.
+    if (job.role === "review" && job.reviewRetry) job.reviewRetry.denials = 0;
+    else job.fingerprint = undefined;
+    job.transientRetryAt = undefined;
+    this.save(job);
   }
   save(job: Job) {
     job.updatedAt = new Date().toISOString();

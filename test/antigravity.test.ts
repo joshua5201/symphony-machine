@@ -336,7 +336,11 @@ test("gives the reviewer read-only Linear access and a GitHub COMMENT review com
     args[args.indexOf("--settings") + 1],
   ).permissions;
   assert.ok(allow.includes("mcp(official-linear/get_issue)"));
-  assert.ok(allow.includes("command(gh pr review --comment)"));
+  assert.ok(allow.includes("command(gh pr review)"));
+  assert.ok(!allow.includes("command(gh pr)"));
+  const prompt = args.find((arg) => arg.startsWith("--print="))!;
+  assert.match(prompt, /gh pr review --comment NUMBER --repo/);
+  assert.match(prompt, /Never use --approve .*--request-changes/);
   for (const tool of [
     "save_issue",
     "save_comment",
@@ -554,4 +558,76 @@ test("a human decision from a read-only reviewer reaches the coordinator", async
   const response = await runner.run({ ...input, role: "review" });
   assert.equal(response.result?.decision, "blocked");
   assert.equal(response.result?.humanDecision, true);
+});
+
+test("review denial is distinct from a waiting human question, even on agy success", async (t) => {
+  for (const [result, expected] of [
+    [
+      {
+        status: "SUCCESS",
+        denied_actions: [{ action: "command", display_name: "Bash" }],
+      },
+      "permission",
+    ],
+    [{ status: "WAITING" }, undefined],
+    [
+      {
+        status: "WAITING",
+        denied_actions: [{ action: "mcp", display_name: "CallMcpTool" }],
+      },
+      "permission",
+    ],
+  ] as const) {
+    const { runner, input } = await fixture(t, { result });
+    const response = await runner.run({ ...input, role: "review" });
+    assert.equal(response.outcome, "blocked");
+    assert.equal(response.failure, expected);
+    assert.equal(response.threadId, "new-turn");
+    assert.equal(response.result, undefined);
+  }
+});
+
+test("review handoff after a verified post denies another gh pr review", async (t) => {
+  const { runner, input, calls } = await fixture(t);
+  await runner.run({
+    ...input,
+    role: "review",
+    threadId: "saved",
+    reviewPosted: true,
+  });
+  const [, { args }] = await calls();
+  const { allow, deny } = JSON.parse(
+    args[args.indexOf("--settings") + 1],
+  ).permissions;
+  assert.ok(!allow.includes("command(gh pr review)"));
+  assert.ok(deny.includes("command(gh pr review)"));
+  assert.ok(allow.includes("command(gh pr view)"));
+  assert.ok(deny.includes("mcp(official-linear/save_issue)"));
+});
+
+test("review retries distinguish CLI confirmation diagnostics from file errors", async (t) => {
+  const io = await fixture(t, {
+    events: [
+      {
+        event: "step_update",
+        step_update: {
+          step_type: "tool",
+          state: "ERROR",
+          tool_name: "run_command",
+          tool_info: { output: "gh: open review.md: permission denied" },
+        },
+      },
+    ],
+    result: { status: "ERROR", denied_actions: [] },
+  });
+  const failed = await io.runner.run({ ...io.input, role: "review" });
+  assert.equal(failed.outcome, "failed");
+  assert.equal(failed.failure, undefined);
+  const cli = await fixture(t, {
+    stderr: 'Print mode: soft-denying tool confirmation "Bash" at step 50',
+    result: false,
+  });
+  const denied = await cli.runner.run({ ...cli.input, role: "review" });
+  assert.equal(denied.outcome, "blocked");
+  assert.equal(denied.failure, "permission");
 });

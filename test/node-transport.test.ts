@@ -403,3 +403,46 @@ test("worker reads the ticket worktree HEAD and detects uncommitted files", asyn
     }
   }
 });
+
+test("remote review carries the existing post guard and reports tool permission denials", async (t) => {
+  const { master, workerOptions, command } = fixture(t);
+  const { port } = await master.start();
+  const worker = new NodeWorker({
+    ...workerOptions,
+    masterUrl: `http://127.0.0.1:${port}`,
+    codex: {
+      failure: undefined,
+      async run() {
+        assert.fail("unexpected Codex run");
+      },
+    },
+    antigravity: {
+      async run(input) {
+        assert.equal(input.reviewPosted, true);
+        return {
+          threadId: "existing",
+          outcome: "blocked",
+          failure: "permission",
+        };
+      },
+    },
+  });
+  await worker.pollOnce();
+  const result = master.dispatch("worker", "review-retry", {
+    ...command,
+    input: {
+      ...command.input,
+      provider: "antigravity",
+      role: "review",
+      threadId: "existing",
+      reviewPosted: true,
+    },
+  });
+  await worker.pollOnce();
+  await worker.pollOnce();
+  assert.deepEqual(await result, {
+    threadId: "existing",
+    outcome: "blocked",
+    failure: "permission",
+  });
+});
