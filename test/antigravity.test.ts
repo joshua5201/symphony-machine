@@ -197,6 +197,11 @@ const status = (...members: Record<string, unknown>[]) =>
   toolResult("swarm", { action: "status" }, { members });
 const board = (...messages: Record<string, unknown>[]) =>
   toolResult("read_board", { since: 0, channel: "*" }, { messages });
+const start = { seq: 1, agent: "coordinator", text: "Scope confirmed" };
+const progress = [
+  { seq: 3, agent: "parser", text: "Running checks" },
+  { seq: 4, agent: "parser", text: "Checking parser output" },
+];
 const assignment = {
   seq: 3,
   agent: "parser",
@@ -210,12 +215,12 @@ const parserBrief = {
 const helperReport = {
   seq: 4,
   agent: "helper",
-  text: "@parser [symphony-complete smoke] Smoke test passed",
+  text: "@parser [symphony-complete smoke 3] Smoke test passed",
 };
 const parserReport = {
   seq: 5,
   agent: "parser",
-  text: "@coordinator [symphony-complete parse] Parser tests passed",
+  text: "@coordinator [symphony-complete parse 2] Parser tests passed",
 };
 const testerBrief = {
   seq: 6,
@@ -225,7 +230,7 @@ const testerBrief = {
 const testerReport = {
   seq: 7,
   agent: "tester",
-  text: "@coordinator [symphony-complete verify] Expected behavior verified",
+  text: "@coordinator [symphony-complete verify 6] Expected behavior verified",
 };
 
 const completeRoster = status(
@@ -234,6 +239,7 @@ const completeRoster = status(
   member("tester", 7),
 );
 const completeBoard = board(
+  start,
   parserBrief,
   assignment,
   helperReport,
@@ -314,7 +320,7 @@ test("retains evidence from an existing single-worker conversation", async (t) =
   const { input, runner } = await fixture(t, {
     events: [
       status(member("implementation", 2)),
-      board({
+      board(start, {
         seq: 2,
         agent: "implementation",
         text: "@coordinator [symphony-implementation-complete] Verified",
@@ -354,50 +360,59 @@ test("rejects unfinished work, disguised or stale evidence, and model substituti
     [
       add("parser"),
       status(member("parser", 5)),
-      board(parserBrief, { ...parserReport, agent: "coordinator" }),
+      board(start, parserBrief, ...progress, {
+        ...parserReport,
+        agent: "coordinator",
+      }),
     ],
     [
       add("parser"),
       status(member("parser", 6)),
-      board(parserBrief, parserReport),
+      board(start, parserBrief, ...progress, parserReport),
     ],
     [
       add("parser"),
       status({ ...member("parser", 5), last_post_seq: undefined }),
-      board(parserBrief, parserReport),
+      board(start, parserBrief, ...progress, parserReport),
     ],
     [
       add("parser"),
       status({ ...member("parser", 5), killed: true }),
-      board(parserBrief, parserReport),
+      board(start, parserBrief, ...progress, parserReport),
     ],
     [
       add("parser"),
       status(member("parser", 5)),
-      board(parserBrief, {
+      board(start, parserBrief, ...progress, {
         ...parserReport,
-        text: "@coordinator [symphony-complete parse]",
+        text: "@coordinator [symphony-complete parse 2]",
       }),
     ],
     [
       add("parser"),
       status(member("parser", 5, "gemini-4-hydrogen-medium")),
-      board(parserBrief, parserReport),
+      board(start, parserBrief, ...progress, parserReport),
     ],
     [
       add("parser", "gemini-4-hydrogen-medium"),
       status(member("parser", 5)),
-      board(parserBrief, parserReport),
+      board(start, parserBrief, ...progress, parserReport),
     ],
     [
       add("parser"),
       status(member("parser", 5), member("helper", 4)),
-      board(parserBrief, assignment, parserReport),
+      board(start, parserBrief, assignment, progress[1], parserReport),
     ],
     [
       add("parser"),
       status(member("parser", 5)),
-      board(parserBrief, { ...parserBrief, seq: 3 }, parserReport),
+      board(
+        start,
+        parserBrief,
+        { ...parserBrief, seq: 3 },
+        progress[1],
+        parserReport,
+      ),
     ],
   ]) {
     const { input, runner } = await fixture(t, { events });
@@ -407,21 +422,67 @@ test("rejects unfinished work, disguised or stale evidence, and model substituti
   }
 });
 
-test("an earlier report cannot verify a reassigned task", async (t) => {
+test("a resumed Lead must read every board page through the reported head", async (t) => {
+  const firstPage = toolResult(
+    "read_board",
+    { since: 0, channel: "*" },
+    { head: 5, messages: [start, parserBrief] },
+  );
+  const lastPage = toolResult(
+    "read_board",
+    { since: 2, channel: "*" },
+    { head: 5, messages: [...progress, parserReport] },
+  );
+  const roster = status(member("parser", 5));
+  for (const [events, expected] of [
+    [[roster, firstPage, lastPage], "completed"],
+    [[roster, board(parserBrief, ...progress, parserReport)], "failed"],
+    [[roster, board(start, parserBrief, progress[1], parserReport)], "failed"],
+    [
+      [
+        roster,
+        toolResult(
+          "read_board",
+          { since: 0, channel: "*" },
+          {
+            head: 6,
+            messages: [start, parserBrief, ...progress, parserReport],
+          },
+        ),
+      ],
+      "failed",
+    ],
+  ] as const) {
+    const { input, runner } = await fixture(t, { events: [...events] });
+    assert.equal(
+      (await runner.run({ ...input, ...lead, threadId: "saved-conversation" }))
+        .outcome,
+      expected,
+    );
+  }
+});
+
+test("a delayed report from the same worker cannot verify a newer assignment", async (t) => {
   const retry = {
-    seq: 8,
+    seq: 6,
     agent: "coordinator",
     text: "@parser [symphony-reassign parse] Check the revised parser",
   };
   const posted = toolResult("post_message", { text: retry.text }, {});
   for (const completed of [false, true]) {
-    const later = completed ? [{ ...parserReport, seq: 9 }] : [];
+    const later = {
+      ...parserReport,
+      seq: 7,
+      text: completed
+        ? "@coordinator [symphony-complete parse 6] Verified revised parser"
+        : parserReport.text,
+    };
     const { input, runner } = await fixture(t, {
       events: [
         add("parser"),
         posted,
-        status(member("parser", completed ? 9 : 5)),
-        board(parserBrief, parserReport, retry, ...later),
+        status(member("parser", 7)),
+        board(start, parserBrief, ...progress, parserReport, retry, later),
       ],
     });
     assert.equal(

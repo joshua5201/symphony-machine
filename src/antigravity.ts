@@ -156,7 +156,8 @@ function swarmModel(implementation: RunInput["implementation"]): string {
 
 const swarmAssignment =
   /^@(\S+)\s+\[symphony-(assignment|reassign) (\S+)\]\s+\S/;
-const swarmReport = /^@(\S+)\s+\[symphony-(complete|blocked) (\S+)\]\s+\S/;
+const swarmReport =
+  /^@(\S+)\s+\[symphony-(complete|blocked) (\S+) (\d+)\]\s+\S/;
 const noSwarm = "no swarm yet; add a worker to start one";
 
 class SwarmEvidence {
@@ -164,6 +165,7 @@ class SwarmEvidence {
   private readonly failedAdds = new Set<string>();
   private readonly postedAssignments = new Set<string>();
   private readonly board = new Map<number, { agent: string; text: string }>();
+  private boardHead = 0;
   private roster?: Record<string, unknown>[];
   private rosterRequired = false;
 
@@ -225,6 +227,8 @@ class SwarmEvidence {
       this.rosterRequired = true;
     } else if (name === "read_board" && Array.isArray(output.messages)) {
       this.rosterRequired = true;
+      if (typeof output.head === "number")
+        this.boardHead = Math.max(this.boardHead, output.head);
       for (const message of output.messages.map(object)) {
         const seq = message.seq;
         if (typeof seq === "number" && Number.isSafeInteger(seq))
@@ -282,15 +286,19 @@ class SwarmEvidence {
           return false;
       }
     }
+    // All channels share the same sequence. A later page alone can hide
+    // unfinished assignments even if every worker's latest post is visible.
+    if (this.boardHead > this.board.size) return false;
     const assignments = new Map<
       string,
-      { from: string; worker: string; done: boolean }
+      { from: string; worker: string; seq: number; done: boolean }
     >();
     const assigned = new Set<string>();
     const observedPosts = new Set<string>();
-    for (const [seq, { agent, text }] of [...this.board].sort(
-      ([a], [b]) => a - b,
-    )) {
+    for (let seq = 1; seq <= this.board.size; seq++) {
+      const entry = this.board.get(seq);
+      if (!entry) return false;
+      const { agent, text } = entry;
       const assignment = text.match(swarmAssignment);
       if (assignment && (agent === "coordinator" || workers.has(agent))) {
         const [, worker, kind, task] = assignment;
@@ -299,14 +307,18 @@ class SwarmEvidence {
         if (kind === "assignment" ? previous : previous?.from !== agent)
           return false;
         assigned.add(worker);
-        assignments.set(task, { from: agent, worker, done: false });
+        assignments.set(task, { from: agent, worker, seq, done: false });
         if (agent === "coordinator") observedPosts.add(text.trim());
       }
       const report = text.match(swarmReport);
       if (report) {
-        const [, to, status, task] = report;
+        const [, to, status, task, assignmentSeq] = report;
         const current = assignments.get(task);
-        if (current?.worker === agent && current.from === to)
+        if (
+          current?.worker === agent &&
+          current.from === to &&
+          current.seq === Number(assignmentSeq)
+        )
           current.done = status === "complete";
       }
       // A conversation started before optional delegation can retain its
