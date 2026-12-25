@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
@@ -9,6 +9,7 @@ import { Store, type Job } from "../src/store.js";
 import type { LinearIssue } from "../src/linear.js";
 import {
   GitHub,
+  runCommand,
   type CommandResult,
   type CommandRunner,
   type PrInfo,
@@ -727,6 +728,105 @@ test("an explicit skip starts the post-merge cooldown only after the target CI g
   await f.merge();
   assert.deepEqual(f.mergedNumbers(), [1]);
   f.state.now++;
+  await f.merge();
+  assert.deepEqual(f.mergedNumbers(), [1, 2]);
+  assert.deepEqual(f.linearWrites, []);
+});
+
+test("a verified documentation-only target lets the next PR finish the normal cooldown and preflight", async (t) => {
+  const f = setup(t);
+  f.repo.target_ci_init_delay_seconds = 10;
+  f.machine.config.merge.cooldown_minutes = 1;
+  t.mock.method(Date, "now", () => f.state.now);
+  const path = f.repo.path;
+  const git = async (...args: string[]) => {
+    const result = await runCommand("git", args, path);
+    assert.equal(result.code, 0, result.stderr);
+    return result.stdout.trim();
+  };
+  await git("init", "--quiet");
+  await git("config", "user.email", "test@example.com");
+  await git("config", "user.name", "Test");
+  mkdirSync(join(path, ".github/workflows"), { recursive: true });
+  writeFileSync(
+    join(path, ".github/workflows/ci.yml"),
+    `on: {push: {paths: ['src/**']}}
+jobs: {ci: {runs-on: ubuntu-latest, steps: [{run: echo ok}]}}
+`,
+  );
+  await git("add", ".github");
+  await git("commit", "--quiet", "-m", "Set up CI");
+  mkdirSync(join(path, "docs"));
+  writeFileSync(join(path, "docs/guide.md"), "Documentation\n");
+  await git("add", "docs");
+  await git("commit", "--quiet", "-m", "Update guide");
+  const sha = await git("rev-parse", "HEAD");
+  const merge = {
+    number: 1,
+    merged: true,
+    merged_at: prTime,
+    merge_commit_sha: sha,
+    base: { ref: f.repo.branch, repo: { full_name: f.repo.github } },
+    head: { sha: "d".repeat(40) },
+    commits: 1,
+  };
+  const responses: Record<string, string> = {
+    [`repos/${f.repo.github}/commits/${sha}`]: "Update guide",
+    [`repos/${f.repo.github}/commits/${sha}/pulls?per_page=100`]:
+      JSON.stringify([[merge]]),
+    [`repos/${f.repo.github}/pulls/1`]: JSON.stringify(merge),
+  };
+  let runReads = 0;
+  const docsCi = new GitHub(gitConfig(f.repo), async (file, args, cwd) => {
+    if (file === "git") return runCommand(file, args, cwd);
+    if (args[0] === "run") {
+      assert.equal(args[args.indexOf("--commit") + 1], sha);
+      runReads++;
+      return { code: 0, stderr: "", stdout: "[]" };
+    }
+    const key = args[1];
+    assert.ok(Object.hasOwn(responses, key), `Unexpected command: ${key}`);
+    return { code: 0, stderr: "", stdout: responses[key] };
+  });
+  const readHealth = f.github.masterHealth.bind(f.github);
+  t.mock.method(
+    f.github,
+    "masterHealth",
+    (options?: Parameters<typeof readHealth>[0]) =>
+      options?.sha === sha ? docsCi.masterHealth(options) : readHealth(options),
+  );
+  f.candidate("first", 1);
+  const { issue: second, pr } = f.candidate("second", 2);
+  await f.health();
+  await f.plan();
+  f.state.now += 10_000;
+  await f.health();
+  await f.merge();
+  assert.deepEqual(f.mergedNumbers(), [1]);
+
+  f.state.targetSha = sha;
+  await f.health();
+  await f.merge();
+  f.state.now += 10_000;
+  await f.health();
+  await f.merge();
+  assert.equal(second.state, f.repo.states.ready_to_merge);
+  assert.deepEqual(f.linearWrites, []);
+  f.state.now += 59_999;
+  await f.merge();
+  assert.deepEqual(f.mergedNumbers(), [1]);
+
+  const readsBeforeExpiry = runReads;
+  f.state.now++;
+  pr.checks = "pending";
+  await f.merge();
+  assert.ok(
+    runReads > readsBeforeExpiry,
+    "cooldown expiry rechecks the exact target",
+  );
+  assert.deepEqual(f.mergedNumbers(), [1]);
+
+  pr.checks = "success";
   await f.merge();
   assert.deepEqual(f.mergedNumbers(), [1, 2]);
   assert.deepEqual(f.linearWrites, []);
