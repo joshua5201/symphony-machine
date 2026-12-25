@@ -1,5 +1,12 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import {
+  mkdir,
+  mkdtemp,
+  readFile,
+  realpath,
+  rm,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
@@ -636,7 +643,7 @@ test("an explicit target CI skip excuses only missing runs", async () => {
   assert.equal(commitReads, 2);
 });
 
-test("target health with no runs requires an explicit GitHub skip instruction", async () => {
+test("target health with no runs or path evidence requires an explicit GitHub skip instruction", async () => {
   const sha = "target-sha";
   let commitMessage = "";
   const github = new GitHub(
@@ -682,6 +689,187 @@ test("target health with no runs requires an explicit GitHub skip instruction", 
       message,
     );
   }
+});
+
+test("zero target runs can be explained by the exact documentation merge and committed workflows", async (t) => {
+  let sha: string;
+  let before: string;
+  let runs: unknown[] = [];
+  let activityOverrides: Record<string, unknown> | null = {};
+  let queryFailed = false;
+  const f = await fixture(t, (args) => {
+    if (args[0] === "run") return okay(JSON.stringify(runs));
+    const merge = {
+      activity_type: "pr_merge",
+      ref: "refs/heads/master",
+      before,
+      after: sha,
+    };
+    switch (args[1]) {
+      case `repos/test/repo/commits/${sha}`:
+        return okay("Update guides");
+      case "repos/test/repo/activity?ref=refs%2Fheads%2Fmaster&per_page=1&direction=desc":
+        return queryFailed
+          ? { code: 1, stdout: "", stderr: "API unavailable" }
+          : okay(
+              JSON.stringify(
+                activityOverrides ? [{ ...merge, ...activityOverrides }] : [],
+              ),
+            );
+      default:
+        throw new Error(`Unexpected gh call: ${args.join(" ")}`);
+    }
+  });
+  const github = new GitHub({ ...f.config, path: f.seed }, f.runner);
+  const workflows = join(f.seed, ".github/workflows");
+  const jobs = `
+jobs:
+  ci:
+    runs-on: ubuntu-latest
+    steps:
+      - {uses: actions/checkout@v4}
+      - {uses: actions/setup-node@v4.2.0}
+      - {uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683}
+      - {run: echo ok}
+`;
+  const backend = join(workflows, "backend.yml");
+  await mkdir(workflows, { recursive: true });
+  await writeFile(
+    backend,
+    `on:
+  pull_request:
+    paths: &sources ['src/**', 'packages/**/generated.js', 'project.json']
+  push:
+    branches: [main, master]
+    paths: *sources
+${jobs}`,
+  );
+  await writeFile(
+    join(workflows, "release.yaml"),
+    `on:
+  push:
+    paths-ignore: ['docs/**']
+${jobs}`,
+  );
+  await writeFile(
+    join(workflows, "review.yml"),
+    `on: [pull_request, workflow_dispatch]\n${jobs}`,
+  );
+  const commit = async () => {
+    before = await git(f.seed, "rev-parse", "HEAD");
+    await git(f.seed, "add", "--all");
+    await git(f.seed, "commit", "-m", "Update fixture");
+    return git(f.seed, "rev-parse", "HEAD");
+  };
+  const beforeBatch = await commit();
+  await mkdir(join(f.seed, "src"));
+  await writeFile(join(f.seed, "src/app.ts"), "export const app = true;\n");
+  await commit();
+  await mkdir(join(f.seed, "docs"));
+  await writeFile(join(f.seed, "docs/guide.md"), "Documentation\n");
+  sha = await commit();
+  const health = () => github.masterHealth({ sha, checkSkip: true });
+  const missing = () => ({ sha, status: "unknown", missingRuns: [] });
+  assert.deepEqual(await github.masterHealth({ sha }), missing());
+  // Uncommitted edits cannot change the target's workflow evidence.
+  await writeFile(backend, `on: push\n${jobs}`);
+  assert.deepEqual(await health(), { sha, status: "success" });
+
+  for (const overrides of [
+    { before: beforeBatch }, // The full update also contains src/app.ts.
+    { before: null },
+    { after: "b".repeat(40) },
+    { ref: "refs/heads/other" },
+    { activity_type: "push" },
+    { activity_type: "force_push" },
+    { activity_type: "merge_queue_merge" },
+    null,
+  ]) {
+    activityOverrides = overrides;
+    assert.deepEqual(await health(), missing());
+  }
+  activityOverrides = {};
+  queryFailed = true;
+  await assert.rejects(health, /API unavailable/);
+  queryFailed = false;
+
+  const configured = new GitHub(
+    { ...f.config, path: f.seed, requiredWorkflows: ["backend.yml"] },
+    f.runner,
+  );
+  assert.deepEqual(await configured.masterHealth({ sha, checkSkip: true }), {
+    sha,
+    status: "unknown",
+    missingRuns: ["backend.yml"],
+  });
+  runs = [
+    { headSha: "b".repeat(40), status: "completed", conclusion: "success" },
+  ];
+  assert.deepEqual(
+    await health(),
+    missing(),
+    "only a genuinely empty run list qualifies",
+  );
+  for (const [status, conclusion, expected] of [
+    ["in_progress", "", "pending"],
+    ["completed", "failure", "failure"],
+  ]) {
+    runs = [{ headSha: sha, status, conclusion }];
+    assert.deepEqual(await health(), { sha, status: expected });
+  }
+  runs = [];
+
+  for (const source of [
+    `on: {push: {paths: ['docs/**']}}\n${jobs}`,
+    `on: {push: {paths: ['docs/**/guide.md']}}\n${jobs}`,
+    `on: {push: {paths: ['src/**', '!docs/**'], paths-ignore: ['docs/**']}}\n${jobs}`,
+    `on: {Push: {paths: ['src/**']}}\n${jobs}`,
+    `on: {push: {paths: ['src/**']}, push: {paths: ['docs/**']}}\n${jobs}`,
+    `on: {push: {paths: ['src/**']}}\njobs: { ci: { invalid: true } }`,
+    `on: {push: {paths: ['src/**']}}\njobs: { ci: { uses: owner/repo/.github/workflows/ci.yml@v1 } }`,
+    ...[
+      "{name: Missing command}",
+      "{run: echo ok, uses: actions/checkout@v4}",
+      "{run: false}",
+      "echo ok",
+      "{uses: '$/.github/actions/local@v1'}",
+      "{uses: './.github/actions/local'}",
+      "{uses: actions/checkout@main}",
+    ].map(
+      (step) =>
+        `on: {push: {paths: ['src/**']}}\n${jobs.replace("{run: echo ok}", step)}`,
+    ),
+    "on: [missing, closing, bracket",
+  ]) {
+    await writeFile(backend, source);
+    await commit();
+    await writeFile(join(f.seed, "docs/guide.md"), source);
+    sha = await commit();
+    assert.deepEqual(await health(), missing(), source);
+  }
+
+  await writeFile(
+    backend,
+    `on: {push: {paths: ['src/**', 'base.txt']}}\n${jobs}`,
+  );
+  await commit();
+  await writeFile(join(f.seed, "base.txt"), "Code change\n");
+  await writeFile(join(f.seed, "docs/guide.md"), "Also updates docs\n");
+  sha = await commit();
+  assert.deepEqual(await health(), missing());
+  await git(f.seed, "mv", "base.txt", "docs/moved.md");
+  sha = await commit();
+  assert.deepEqual(
+    await health(),
+    missing(),
+    "the source of the rename is outside docs",
+  );
+
+  await rm(workflows, { recursive: true });
+  await commit();
+  await writeFile(join(f.seed, "docs/guide.md"), "No workflows\n");
+  sha = await commit();
+  assert.deepEqual(await health(), missing());
 });
 
 const androidWorkflows = [

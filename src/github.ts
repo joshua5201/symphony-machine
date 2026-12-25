@@ -4,6 +4,7 @@ import { realpathSync } from "node:fs";
 import { appendFile, lstat, mkdir, readFile } from "node:fs/promises";
 import { basename, dirname, resolve } from "node:path";
 import { SharedAuthError } from "./recovery.js";
+import { workflowExcludesDocsPush } from "./target-ci.js";
 
 export type CheckStatus = "pending" | "success" | "failure" | "unknown";
 
@@ -203,6 +204,13 @@ interface WorkflowDefinition {
   state: string;
 }
 
+interface RefActivity {
+  activity_type: string;
+  ref: string;
+  before: string;
+  after: string;
+}
+
 interface Ownership {
   repo: string;
   path: string;
@@ -217,6 +225,7 @@ const prFields =
   "number,url,headRefOid,baseRefName,headRefName,state,isDraft,mergeable,reviewDecision,updatedAt,statusCheckRollup";
 const runFields = "workflowDatabaseId,status,conclusion,headSha,url";
 const issuePattern = /^[a-z0-9][a-z0-9_-]*$/;
+const objectIdPattern = /^[0-9a-f]{40}$/;
 
 // Git records canonical worktree paths (notably /private/tmp on macOS).
 function canonicalPath(path: string): string {
@@ -664,12 +673,93 @@ export class GitHub {
     }
   }
 
+  private async docsPushExcluded(sha: string): Promise<boolean> {
+    if (!objectIdPattern.test(sha)) return false;
+    const readGit = async (args: string[]) => {
+      const result = await this.runner(
+        "git",
+        ["--no-replace-objects", ...args],
+        this.repo.path,
+      );
+      // Missing local objects leave the proof incomplete.
+      return result.code === 0 ? result.stdout : undefined;
+    };
+    const commit = await readGit(["cat-file", "commit", sha]);
+    const headers = commit?.split("\n\n", 1)[0].split("\n") ?? [];
+    const parents = headers.filter((line) => line.startsWith("parent "));
+    const parent = parents[0]?.slice("parent ".length);
+    if (parents.length !== 1 || !parent || !objectIdPattern.test(parent))
+      return false;
+
+    const diff = await readGit([
+      "diff-tree",
+      "--no-commit-id",
+      "-r",
+      "--raw",
+      "-z",
+      "--no-renames",
+      "--ignore-submodules=none",
+      parent,
+      sha,
+      "--",
+    ]);
+    const changed = diff?.split("\0") ?? [];
+    if (changed.pop() !== "" || !changed.length || changed.length % 2)
+      return false;
+    const files: string[] = [];
+    for (let i = 0; i < changed.length; i += 2) {
+      if (
+        !/^:(?:000000|100644) (?:000000|100644) [0-9a-f]+ [0-9a-f]+ [AMD]$/.test(
+          changed[i],
+        ) ||
+        !changed[i + 1].startsWith("docs/") ||
+        !changed[i + 1].endsWith(".md")
+      )
+        return false;
+      files.push(changed[i + 1]);
+    }
+
+    // GitHub filters the entire branch update. Only the latest activity can
+    // establish its range when a target SHA might have been pushed again later.
+    const ref = `refs/heads/${this.repo.branch}`;
+    const activity: unknown = JSON.parse(
+      await this.ghApi(
+        `activity?ref=${encodeURIComponent(ref)}&per_page=1&direction=desc`,
+        [],
+      ),
+    );
+    if (!Array.isArray(activity) || activity.length !== 1) return false;
+    const [latest] = activity as (RefActivity | null)[];
+    if (
+      latest?.activity_type !== "pr_merge" ||
+      latest.ref !== ref ||
+      latest.before !== parent ||
+      latest.after !== sha
+    )
+      return false;
+
+    const tree = await readGit(["ls-tree", "-z", `${sha}:.github/workflows`]);
+    const entries = tree?.split("\0") ?? [];
+    if (entries.pop() !== "") return false;
+    const workflows = entries.filter((entry) => /\.ya?ml$/i.test(entry));
+    if (!workflows.length) return false;
+    for (const entry of workflows) {
+      const blob = /^100(?:644|755) blob ([0-9a-f]{40})\t/.exec(entry)?.[1];
+      if (!blob) return false;
+      const source = await readGit(["cat-file", "blob", blob]);
+      if (source === undefined || !workflowExcludesDocsPush(source, files))
+        return false;
+    }
+    return true;
+  }
+
   async masterHealth(
     options: { sha?: string; checkSkip?: boolean } = {},
   ): Promise<TargetHealth> {
     const sha = options.sha ?? (await this.targetCommit());
     const workflows = this.repo.requiredWorkflows;
     let runs: WorkflowRun[];
+    let noRunsReported = false;
     const missingRuns: string[] = [];
     const args = [
       "run",
@@ -695,6 +785,7 @@ export class GitHub {
       const found = JSON.parse(
         await this.gh([...args, "--limit", "100"]),
       ) as WorkflowRun[];
+      noRunsReported = Array.isArray(found) && found.length === 0;
       const latest = new Map<number, WorkflowRun>();
       for (const run of found)
         if (run.headSha === sha && !latest.has(run.workflowDatabaseId))
@@ -715,6 +806,8 @@ export class GitHub {
           ".commit.message",
         ]);
         if (skipsPushChecks(message)) return { ...health, status: "success" };
+        if (noRunsReported && (await this.docsPushExcluded(sha)))
+          return { ...health, status: "success" };
       }
       return { ...health, status: "unknown", missingRuns };
     }
