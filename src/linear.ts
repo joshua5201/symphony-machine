@@ -594,10 +594,70 @@ export class LinearClient {
     },
   ): Promise<void> {
     if (this.modern) return this.modern.writes.updateIssue(id, patch);
-    await this.call(this.tool(["save_issue", "update_issue"]), {
+    const tool = this.tool(["save_issue", "update_issue"]);
+    const properties = tool.inputSchema.properties ?? {};
+    const { state, labels, addLabels, removeLabels } = patch;
+    if (
+      (addLabels?.length && !("addLabels" in properties)) ||
+      (removeLabels?.length && !("removeLabels" in properties))
+    ) {
+      if (!("labels" in properties))
+        throw new Error(
+          `Linear MCP tool ${tool.name} does not support the requested label changes.`,
+        );
+      const current = labels ?? (await this.readLegacyLabelsForUpdate(id));
+      const remove = new Set(removeLabels);
+      await this.call(tool, {
+        id,
+        state,
+        labels: [...new Set([...current, ...(addLabels ?? [])])].filter(
+          (label) => !remove.has(label),
+        ),
+      });
+      return;
+    }
+    await this.call(tool, {
       id,
-      ...patch,
+      state,
+      labels,
+      ...("addLabels" in properties ? { addLabels } : {}),
+      ...("removeLabels" in properties ? { removeLabels } : {}),
     });
+  }
+
+  private async readLegacyLabelsForUpdate(id: string): Promise<string[]> {
+    const tool = this.tool(["get_issue"]);
+    const raw = asObject(
+      await this.call(tool, {
+        id,
+        ...("fields" in (tool.inputSchema.properties ?? {})
+          ? { fields: ["id", "uuid", "labels"] }
+          : {}),
+      }),
+      "issue for label update",
+    );
+    const issue = isObject(raw.issue) ? raw.issue : raw;
+    if (![issue.id, issue.uuid, issue.identifier].includes(id))
+      throw new Error(
+        "Linear get_issue returned a different issue for label update.",
+      );
+    if (!Array.isArray(issue.labels))
+      throw new Error(
+        "Linear get_issue returned no label array for label update.",
+      );
+    const labels = issue.labels.map((value: unknown) => {
+      const name = isObject(value) ? value.name : value;
+      if (typeof name !== "string" || !name.trim())
+        throw new Error(
+          "Linear get_issue returned an invalid label for label update.",
+        );
+      return name;
+    });
+    if (new Set(labels).size !== labels.length)
+      throw new Error(
+        "Linear get_issue returned ambiguous labels for label update.",
+      );
+    return labels;
   }
 
   async comment(id: string, body: string): Promise<void> {

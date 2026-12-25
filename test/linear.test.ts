@@ -449,6 +449,86 @@ test("uses advertised save_issue/save_comment schemas for writes", async (t) => 
   });
 });
 
+test("preserves current labels before commenting when legacy updates lack addLabels", async (t) => {
+  const remote = await fixture({
+    call: ({ name }) => ({
+      content: [],
+      structuredContent:
+        name === "get_issue"
+          ? {
+              issue: {
+                ...issue("3"),
+                labels: ["no-auto-pickup", { name: "Release" }, "new-session"],
+              },
+            }
+          : { id: "3" },
+    }),
+  });
+  t.after(() => remote.close());
+  await remote.seedAuth();
+  const client = new LinearClient(remote);
+  t.after(() => client.close());
+  await client.connect();
+
+  await client.updateIssue("3", {
+    state: "Blocked",
+    addLabels: ["needs-human"],
+    removeLabels: ["new-session"],
+  });
+  await client.comment("3", "Decision needed.");
+
+  assert.deepEqual(remote.calls, [
+    { name: "get_issue", arguments: { id: "3" } },
+    {
+      name: "save_issue",
+      arguments: {
+        id: "3",
+        state: "Blocked",
+        labels: ["no-auto-pickup", "Release", "needs-human"],
+      },
+    },
+    {
+      name: "save_comment",
+      arguments: { issueId: "3", body: "Decision needed." },
+    },
+  ]);
+});
+
+test("does not replace labels when legacy get_issue returns missing or invalid labels", async (t) => {
+  const remote = await fixture({
+    tools: standardTools().map((entry) =>
+      entry.name === "save_issue"
+        ? tool("save_issue", ["id", "state", "labels"])
+        : entry,
+    ),
+    call: ({ arguments: { id } }) => ({
+      content: [],
+      structuredContent: {
+        ...issue(id),
+        labels: id === "3" ? undefined : ["no-auto-pickup", {}],
+      },
+    }),
+  });
+  t.after(() => remote.close());
+  await remote.seedAuth();
+  const client = new LinearClient(remote);
+  t.after(() => client.close());
+  await client.connect();
+
+  await assert.rejects(
+    client.updateIssue("3", { state: "Blocked", addLabels: ["needs-human"] }),
+    /no label array/,
+  );
+  await assert.rejects(
+    client.updateIssue("4", { state: "Todo", removeLabels: ["needs-human"] }),
+    /invalid label/,
+  );
+  assert.deepEqual(
+    remote.calls.map(({ name }) => name),
+    ["get_issue", "get_issue"],
+  );
+});
+
 test("maps hosted MCP id/uuid fields and resolves minimal blocker relations", async (t) => {
   const issueUuid = "11111111-1111-4111-8111-111111111111";
   const blockerUuid = "22222222-2222-4222-8222-222222222222";

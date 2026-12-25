@@ -358,6 +358,12 @@ test("gives the reviewer read-only Linear access and a GitHub COMMENT review com
     "CreateIssue",
     "UpdateIssue",
     "update_issue",
+    "DeleteIssue",
+    "ShareDocument",
+    "UpdatePullRequestReviewFinding",
+    "UpdateProject",
+    "MergePullRequest",
+    "RunAutomation",
   ]) {
     assert.ok(!allow.includes(`mcp(official-linear/${tool})`));
     assert.ok(deny.includes(`mcp(official-linear/${tool})`));
