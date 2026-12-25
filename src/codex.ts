@@ -25,7 +25,6 @@ export interface RunInput {
   provider?: "codex" | "antigravity";
   role?: "execution" | "review" | "merge";
   implementation?: { model: string; reasoning: string };
-  direct?: boolean;
   cwd: string;
   prompt: string;
   model?: string;

@@ -9,7 +9,6 @@ export type DashboardTicket = {
   identifier: string;
   title: string;
   url: string;
-  mode: "Direct" | "Delegated" | null;
   role: "execution" | "review" | null;
   agentStatus: Job["status"] | null;
   provider?: "codex" | "antigravity";

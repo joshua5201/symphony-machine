@@ -26,7 +26,7 @@ codex:
   linear_mcp_server: linear
   workflow: ~/.agents/workflows/WORKFLOW.md
   lead: { model: gpt-6.2-sol, reasoning: xhigh }
-  implementation: { model: gpt-6.2-sol, reasoning: xhigh }
+  implementation: { model: gpt-6.2-sol, reasoning: xhigh } # Used when the Lead assigns work to Codex workers.
   review: { model: gpt-6.2-sol, reasoning: xhigh }
   maintenance: { model: gpt-6.2-sol, reasoning: xhigh }
 
@@ -66,7 +66,8 @@ repositories:
     project: YOUR-LINEAR-PROJECT-ID
     # nodes: { lead: mac, review: linux, merge: linux }
     # Optional stage overrides. Omitted stages use Codex. Merge defaults to codex.review.
-    # Implementation uses the Lead provider. Antigravity Implementation inherits Lead settings.
+    # Implementation workers use the Lead provider when the Lead assigns work.
+    # Antigravity Implementation defaults to the Lead settings.
     # Use model slugs from agy models. Match the effort suffix when the slug includes one.
     # Projects sharing a GitHub target need identical effective merge settings.
     # agents:

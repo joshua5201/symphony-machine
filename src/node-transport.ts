@@ -73,7 +73,6 @@ const runInput = z.object({
   implementation: z
     .object({ model: z.string(), reasoning: z.string() })
     .optional(),
-  direct: z.boolean().optional(),
 });
 const nodeCommand = z.discriminatedUnion("kind", [
   z.object({ ...repo, kind: z.literal("worktree-status"), issueIdentifier }),

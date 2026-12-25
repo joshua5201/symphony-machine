@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import retry from "retry";
 import type { Config, Repo } from "./config.js";
-import { isDirect, gitConfig, stageRoute, legacyStageRoute } from "./config.js";
+import { gitConfig, stageRoute, legacyStageRoute } from "./config.js";
 import {
   GitHub,
   prChecksReady,
@@ -276,7 +276,7 @@ export class Machine {
       : input.threadId
         ? (job.route ?? legacyStageRoute(this.config, stage))
         : stageRoute(this.config, r, stage);
-    const route = stageRoute(
+    const { unavailableImplementation, ...route } = stageRoute(
       this.config,
       r,
       stage,
@@ -312,31 +312,30 @@ export class Machine {
           attempt: job.reviewAttempt,
         });
     }
-    if (stage === "lead" && route.implementation) {
-      const direct = isDirect(labels);
-      const { model, reasoning } = route.implementation;
-      input.direct = direct;
+    if (stage === "lead") {
+      if (unavailableImplementation) {
+        input.developerInstructions +=
+          "\n" +
+          renderPrompt("implementation-unavailable", {
+            reason: unavailableImplementation.reason,
+          });
+      }
       if (!pending) {
-        job.awaitingWorkerProof = route.provider === "antigravity" && !direct;
+        // Only the completed CLI stream can establish whether workers were used.
+        job.awaitingWorkerProof = route.provider === "antigravity";
         if (job.awaitingWorkerProof) this.store.save(job);
       }
       if (route.provider === "codex") {
-        input.config = {
-          "agents.enabled": true,
-          "agents.default_subagent_model": model,
-          "agents.default_subagent_reasoning_effort": reasoning,
-        };
+        input.config = { "agents.enabled": true };
+        if (route.implementation) {
+          input.config["agents.default_subagent_model"] =
+            route.implementation.model;
+          input.config["agents.default_subagent_reasoning_effort"] =
+            route.implementation.reasoning;
+        }
       } else {
-        if (!direct)
-          input.prompt +=
-            "\n" +
-            renderPrompt("antigravity/delegated-handoff", { requestReview });
-        input.developerInstructions = [
-          input.developerInstructions,
-          direct
-            ? renderPrompt("antigravity/direct")
-            : renderPrompt("antigravity/delegated", { model, reasoning }),
-        ].join("\n");
+        input.prompt +=
+          "\n" + renderPrompt("antigravity/lead-handoff", { requestReview });
       }
     }
     const local = this.jobNode(r, job.role, job) === this.localNode;
@@ -666,7 +665,6 @@ export class Machine {
         identifier: issue?.identifier ?? previous?.identifier ?? id,
         title: issue?.title ?? previous?.identifier ?? id,
         url: issue?.url ?? "",
-        mode: issue ? (isDirect(issue.labels) ? "Direct" : "Delegated") : null,
         role:
           agent?.role === "execution" || agent?.role === "review"
             ? agent.role
@@ -1496,7 +1494,7 @@ export class Machine {
               !prChecksReady(pr)
             )
               throw new JobFailure(
-                "Delegated delivery requires an open, verified PR on the ticket branch",
+                "Antigravity delivery requires an open, verified PR on the ticket branch",
               );
             j.awaitingWorkerProof = false;
             j.status = "done";
@@ -1604,13 +1602,13 @@ export class Machine {
       )
         continue;
       // A Lead may have written Linear before the CLI failed or the launcher
-      // crashed. Only a verified completion can admit this delegated delivery.
+      // crashed. Only a verified completion can admit this Antigravity delivery.
       if (!pending && execution?.awaitingWorkerProof) {
         this.sync({
           issueId: issue.id,
           fromStates: [r.states.review],
           state: r.states.blocked,
-          comment: `The delegated Lead did not complete worker verification. Return the ticket to ${r.states.todo} to resume the Lead before independent review.`,
+          comment: `The Antigravity Lead did not complete delivery verification. Return the ticket to ${r.states.todo} to resume the Lead before independent review.`,
         });
         continue;
       }

@@ -45,11 +45,8 @@ const autoUnavailableError =
   "Antigravity Auto mode is unavailable on this host";
 const invalidModelError =
   "Antigravity rejected the configured model or reasoning effort";
-const implementationWorker = "implementation";
-const implementationComplete =
-  "@coordinator [symphony-implementation-complete]";
 const unverifiedImplementationError =
-  "Antigravity did not verify completion by the configured Implementation worker";
+  "Antigravity did not verify the swarm's assignments, worker settings, and completion evidence";
 const linearReads = [
   "ListIssues",
   "RetrieveEntities",
@@ -257,6 +254,221 @@ function jsonObject(value: unknown): Record<string, unknown> {
   }
 }
 
+function swarmModel(implementation: RunInput["implementation"]): string {
+  if (!implementation) return "";
+  const { model, reasoning } = implementation;
+  if (
+    !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(model) ||
+    !/^(none|low|medium|high|xhigh|max)$/.test(reasoning)
+  )
+    return "";
+  // Swarm has a model parameter, with reasoning encoded in the model ID.
+  return model.endsWith(`-${reasoning}`) ? model : `${model}-${reasoning}`;
+}
+
+const swarmAssignment =
+  /^@(\S+)\s+\[symphony-(assignment|reassign) (\S+)\]\s+\S/;
+const swarmReport =
+  /^@(\S+)\s+\[symphony-(complete|blocked) (\S+) (\d+)\]\s+\S/;
+const noSwarm = "no swarm yet; add a worker to start one";
+
+class SwarmEvidence {
+  private readonly requestedWorkers = new Map<string, number | undefined>();
+  private readonly failedAdds = new Set<string>();
+  private readonly postedAssignments = new Set<string>();
+  private readonly board = new Map<number, { agent: string; text: string }>();
+  private boardHead = 0;
+  private roster?: Record<string, unknown>[];
+  private rosterRequired = false;
+
+  constructor(
+    private readonly model: string,
+    private readonly resuming: boolean,
+  ) {
+    this.rosterRequired = resuming;
+  }
+
+  observe(
+    name: string,
+    state: unknown,
+    tool: Record<string, unknown>,
+    conversationId: string,
+  ) {
+    if (state !== "DONE" && state !== "ERROR") return;
+    const params = object(tool.parameters);
+    const output = jsonObject(tool.output);
+    if (name === "swarm" && params.action === "add") {
+      this.roster = undefined;
+      this.rosterRequired = true;
+      const worker = string(params.name);
+      const group =
+        Array.isArray(params.tasks) ||
+        (typeof params.n === "number" && params.n > 1);
+      const workerId = string(output.conversation_id);
+      if (
+        state === "ERROR" ||
+        !identifier.test(worker) ||
+        !this.model ||
+        params.model !== this.model ||
+        (!group &&
+          (output.status !== "added" ||
+            output.name !== worker ||
+            output.model !== this.model ||
+            !identifier.test(workerId) ||
+            workerId === conversationId))
+      ) {
+        this.failedAdds.add(worker);
+        return;
+      }
+      this.failedAdds.delete(worker);
+      const count = Array.isArray(params.tasks)
+        ? params.tasks.length
+        : params.n;
+      this.requestedWorkers.set(worker, group ? Number(count) : undefined);
+    } else if (name === "swarm" && params.action === "status") {
+      this.roster = Array.isArray(output.members)
+        ? output.members.map(object)
+        : output.status === noSwarm
+          ? []
+          : undefined;
+    } else if (
+      name === "swarm" &&
+      (params.action === "kill" || params.action === "model")
+    ) {
+      this.roster = undefined;
+      this.rosterRequired = true;
+    } else if (name === "read_board" && Array.isArray(output.messages)) {
+      this.rosterRequired = true;
+      if (typeof output.head === "number")
+        this.boardHead = Math.max(this.boardHead, output.head);
+      for (const message of output.messages.map(object)) {
+        const seq = message.seq;
+        if (typeof seq === "number" && Number.isSafeInteger(seq))
+          this.board.set(seq, {
+            agent: string(message.agent),
+            text: string(message.text),
+          });
+      }
+    } else if (
+      name === "post_message" &&
+      swarmAssignment.test(string(params.text))
+    ) {
+      // Require a subsequent roster after giving out another assignment.
+      this.roster = undefined;
+      this.rosterRequired = true;
+      this.postedAssignments.add(string(params.text).trim());
+    }
+  }
+
+  verified(): boolean {
+    if (this.failedAdds.size || (this.rosterRequired && !this.roster))
+      return false;
+    const workers = new Map(
+      this.roster
+        ?.filter(({ role }) => role === "worker")
+        .map((worker) => [string(worker.name), worker]),
+    );
+    for (const [base, count] of this.requestedWorkers) {
+      if (count === undefined) {
+        if (!workers.has(base)) return false;
+      } else {
+        const prefix = `${base}-`;
+        const total = [...workers.keys()].filter((worker) => {
+          if (!worker.startsWith(prefix)) return false;
+          const suffix = worker.slice(prefix.length);
+          const index = Number(suffix);
+          return (
+            String(index) === suffix &&
+            Number.isSafeInteger(index) &&
+            index >= 1 &&
+            index <= count
+          );
+        }).length;
+        if (total !== count || total === 0) return false;
+      }
+    }
+    if (workers.size) {
+      for (const { name, last_post_seq: lastPost } of this.roster ?? []) {
+        if (
+          lastPost !== undefined &&
+          lastPost !== 0 &&
+          (typeof lastPost !== "number" ||
+            this.board.get(lastPost)?.agent !== name)
+        )
+          return false;
+      }
+    }
+    // All channels share the same sequence. A later page alone can hide
+    // unfinished assignments even if every worker's latest post is visible.
+    if (this.boardHead > this.board.size) return false;
+    const assignments = new Map<
+      string,
+      { from: string; worker: string; seq: number; done: boolean }
+    >();
+    const assigned = new Set<string>();
+    const observedPosts = new Set<string>();
+    for (let seq = 1; seq <= this.board.size; seq++) {
+      const entry = this.board.get(seq);
+      if (!entry) return false;
+      const { agent, text } = entry;
+      const assignment = text.match(swarmAssignment);
+      if (assignment && (agent === "coordinator" || workers.has(agent))) {
+        const [, worker, kind, task] = assignment;
+        if (!workers.has(worker) || worker === agent) return false;
+        const previous = assignments.get(task);
+        if (kind === "assignment" ? previous : previous?.from !== agent)
+          return false;
+        assigned.add(worker);
+        assignments.set(task, { from: agent, worker, seq, done: false });
+        if (agent === "coordinator") observedPosts.add(text.trim());
+      }
+      const report = text.match(swarmReport);
+      if (report) {
+        const [, to, status, task, assignmentSeq] = report;
+        const current = assignments.get(task);
+        if (
+          current?.worker === agent &&
+          current.from === to &&
+          current.seq === Number(assignmentSeq)
+        )
+          current.done = status === "complete";
+      }
+      // A conversation started before optional delegation can retain its
+      // original single-worker report. New assignments use task IDs.
+      if (
+        this.resuming &&
+        agent === "implementation" &&
+        workers.get(agent)?.killed === false &&
+        workers.get(agent)?.last_post_seq === seq &&
+        /^@coordinator \[symphony-implementation-complete\]\s+\S/.test(text)
+      )
+        assigned.add(agent);
+    }
+    for (const [name, worker] of workers) {
+      if (
+        !this.model ||
+        worker.model !== this.model ||
+        !assigned.has(name) ||
+        typeof worker.killed !== "boolean"
+      )
+        return false;
+    }
+    return (
+      [...assignments.values()].every(({ done, worker }) => {
+        const member = workers.get(worker);
+        const lastPost = member?.last_post_seq;
+        return (
+          done &&
+          member?.killed === false &&
+          typeof lastPost === "number" &&
+          lastPost > 0
+        );
+      }) &&
+      [...this.postedAssignments].every((message) => observedPosts.has(message))
+    );
+  }
+}
+
 // Never return raw CLI errors, stderr or tool output. Also strip common
 // credentials and signed links if the agent repeats them in its final answer.
 function redact(text: string): string {
@@ -443,36 +655,11 @@ export class AntigravityRunner {
         error instanceof SharedAuthError ? "auth" : undefined,
       );
     }
-    const implementation = input.direct ? undefined : input.implementation;
-    let implementationModel: string | undefined;
-    if (implementation) {
-      try {
-        implementationModel =
-          implementation.model === input.model &&
-          implementation.reasoning === input.reasoning
-            ? leadModel
-            : await this.checkAuto(
-                cwd,
-                implementation.model,
-                implementation.reasoning,
-                input.signal,
-              );
-        // The swarm tool selects a model ID, and exposes no separate effort argument.
-        if (!implementationModel.endsWith(`-${implementation.reasoning}`))
-          throw new Error(
-            "the Antigravity swarm model ID does not encode the configured effort",
-          );
-      } catch (error) {
-        if (input.signal?.aborted) return interrupted();
-        if (error instanceof SharedAuthError)
-          return failureResult(error.message, "auth");
-        return failureResult(
-          error instanceof Error
-            ? `Could not verify the Antigravity Implementation model and reasoning: ${error.message}`
-            : "Could not verify the Antigravity Implementation model and reasoning",
-        );
-      }
-    }
+    const swarmEnabled = input.role === "execution";
+    const workerModel = swarmModel(input.implementation);
+    const swarm = swarmEnabled
+      ? new SwarmEvidence(workerModel, Boolean(input.threadId))
+      : undefined;
     if (input.signal?.aborted) return interrupted();
     if (threadId && this.active.has(threadId))
       return failureResult(
@@ -498,7 +685,7 @@ export class AntigravityRunner {
     }
     const args = [
       ...autoFlags,
-      ...(implementationModel ? [] : ["--disable-slash-commands"]),
+      ...(swarmEnabled ? [] : ["--disable-slash-commands"]),
       "--model",
       input.model,
       "--effort",
@@ -507,7 +694,7 @@ export class AntigravityRunner {
       "stream-json",
       "--settings",
       JSON.stringify({
-        ...(implementationModel ? { disableSlashCommands: false } : {}),
+        ...(swarmEnabled ? { disableSlashCommands: false } : {}),
         ...(planning ? { allowNonWorkspaceAccess: false } : {}),
         permissions: {
           allow: [
@@ -556,11 +743,11 @@ export class AntigravityRunner {
       );
 
     const prompt = [
-      implementationModel
+      swarmEnabled
         ? renderPrompt("antigravity/swarm", {
-            implementationWorker,
-            implementationModel,
-            implementationComplete,
+            workerSettings: workerModel
+              ? renderPrompt("antigravity/swarm-model", { workerModel })
+              : renderPrompt("antigravity/swarm-model-unavailable"),
           })
         : undefined,
       input.developerInstructions,
@@ -576,7 +763,7 @@ export class AntigravityRunner {
     ]
       .filter(Boolean)
       .join("\n\n");
-    args.push(`--print=${implementationModel ? "/swarm " : ""}${prompt}`);
+    args.push(`--print=${swarmEnabled ? "/swarm " : ""}${prompt}`);
 
     if (process.platform === "win32")
       return failureResult(
@@ -642,8 +829,6 @@ export class AntigravityRunner {
     let transient = false;
     let invalidModel = false;
     let autoUnavailable = false;
-    let implementationLastPost: number | undefined;
-    const implementationReports = new Set<number>();
     const diagnose = (diagnostic: string) => {
       authenticationRequired ||= authFailure.test(diagnostic);
       conversationMissing ||= missingConversation.test(diagnostic);
@@ -693,16 +878,7 @@ export class AntigravityRunner {
           );
           return;
         }
-        if (
-          implementationModel &&
-          (!Array.isArray(init.expanded_commands) ||
-            init.expanded_commands.length !== 1 ||
-            object(init.expanded_commands[0]).name !== "swarm")
-        ) {
-          rejectStream("Antigravity could not launch a headless swarm");
-          return;
-        }
-        if (implementationModel && init.model !== leadModel) {
+        if (swarmEnabled && init.model !== leadModel) {
           rejectStream(invalidModelError);
           return;
         }
@@ -731,53 +907,7 @@ export class AntigravityRunner {
         if (step.step_type !== "tool") return;
         const tool = object(step.tool_info);
         const name = string(step.tool_name) || string(tool.name);
-        if (initialized && implementationModel && step.state === "DONE") {
-          const params = object(tool.parameters);
-          if (name === "swarm" && params.action === "add") {
-            const worker = jsonObject(tool.output);
-            const workerId = string(worker.conversation_id);
-            implementationLastPost = undefined;
-            implementationReports.clear();
-            if (
-              params.name !== implementationWorker ||
-              params.model !== implementationModel ||
-              worker.status !== "added" ||
-              worker.name !== implementationWorker ||
-              worker.model !== implementationModel ||
-              !identifier.test(workerId) ||
-              workerId === threadId
-            ) {
-              rejectStream(unverifiedImplementationError);
-              return;
-            }
-          } else if (name === "swarm" && params.action === "status") {
-            const { members } = jsonObject(tool.output);
-            const workers = Array.isArray(members)
-              ? members.map(object).filter(({ role }) => role === "worker")
-              : [];
-            const [worker] = workers;
-            implementationLastPost =
-              workers.length === 1 &&
-              worker.name === implementationWorker &&
-              worker.model === implementationModel &&
-              worker.killed === false &&
-              typeof worker.last_post_seq === "number"
-                ? worker.last_post_seq
-                : undefined;
-          } else if (name === "read_board") {
-            const { messages } = jsonObject(tool.output);
-            if (Array.isArray(messages)) {
-              for (const { agent, seq, text } of messages.map(object)) {
-                if (
-                  agent === implementationWorker &&
-                  typeof seq === "number" &&
-                  string(text).startsWith(implementationComplete)
-                )
-                  implementationReports.add(seq);
-              }
-            }
-          }
-        }
+        if (initialized) swarm?.observe(name, step.state, tool, threadId);
         if (step.state !== "ERROR") return;
         const output = string(tool.output) || string(step.error);
         if (deniedAction.test(output)) permissionDenied = true;
@@ -886,11 +1016,7 @@ export class AntigravityRunner {
         return failureResult(
           "Antigravity did not return a result for the current conversation",
         );
-      if (
-        implementationModel &&
-        (implementationLastPost === undefined ||
-          !implementationReports.has(implementationLastPost))
-      )
+      if (swarm && !swarm.verified())
         return failureResult(unverifiedImplementationError);
 
       if (textOutput) {

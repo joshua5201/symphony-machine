@@ -1,1 +1,0 @@
-Delegated handoff override. Keep the issue in the configured In Progress state while delivering. Do not change it to In Review yourself. After all PR handoff requirements pass, end your final response with {{requestReview}} on its own line. The coordinator moves the ticket to review after verifying worker evidence. Omit that line for unfinished or blocked work.

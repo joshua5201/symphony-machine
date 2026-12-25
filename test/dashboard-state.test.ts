@@ -286,13 +286,17 @@ async function until(predicate: () => boolean) {
 }
 
 test("dashboard groups tickets and live agents by project and retains maintenance findings across restart", async (t) => {
-  const direct = issue(1, { labels: ["Symphony mode/Direct"] });
-  const delegated = issue(2, { team: "Other", project: "Second" });
+  const firstIssue = issue(1, { labels: ["Symphony mode/Direct"] });
+  const secondIssue = issue(2, {
+    labels: ["Symphony mode/Delegated"],
+    team: "Other",
+    project: "Second",
+  });
   const review = issue(3, { state: "In Review", prUrls: [pr(3).url] });
   const inactive = issue(99, { state: "Blocked" });
   const f = await fixture(
     t,
-    [direct, delegated, review, inactive],
+    [firstIssue, secondIssue, review, inactive],
     [{ id: "other", team: "Other", project: "Second" }],
   );
   f.github.prs.set(3, pr(3));
@@ -319,22 +323,27 @@ test("dashboard groups tickets and live agents by project and retains maintenanc
   assert.deepEqual(
     first.tickets
       .filter((ticket) => ticket.agentStatus === "running")
-      .map(({ identifier, mode, role }) => ({ identifier, mode, role }))
+      .map(({ identifier, role }) => ({ identifier, role }))
       .sort((a, b) => a.identifier.localeCompare(b.identifier)),
     [
-      { identifier: direct.identifier, mode: "Direct", role: "execution" },
-      { identifier: review.identifier, mode: "Delegated", role: "review" },
+      { identifier: firstIssue.identifier, role: "execution" },
+      { identifier: review.identifier, role: "review" },
     ],
   );
   assert.deepEqual(
-    second.tickets.map(({ identifier, mode }) => ({ identifier, mode })),
-    [{ identifier: delegated.identifier, mode: "Delegated" }],
+    second.tickets.map(({ identifier }) => identifier),
+    [secondIssue.identifier],
   );
-  const activeDirect = first.tickets.find(
-    (ticket) => ticket.identifier === direct.identifier,
+  for (const { tickets } of snapshot.projects) {
+    for (const ticket of tickets) {
+      assert.ok(!Object.hasOwn(ticket, "mode"), ticket.identifier);
+    }
+  }
+  const activeExecution = first.tickets.find(
+    (ticket) => ticket.identifier === firstIssue.identifier,
   )!;
-  assert.equal(activeDirect.title, direct.title);
-  assert.equal(activeDirect.url, direct.url);
+  assert.equal(activeExecution.title, firstIssue.title);
+  assert.equal(activeExecution.url, firstIssue.url);
   assert.deepEqual(
     first.maintenance.map(({ id, theme, status, summary }) => ({
       id,
@@ -371,7 +380,7 @@ test("dashboard groups tickets and live agents by project and retains maintenanc
     project.tickets.map(({ resumeCommand, ...ticket }) => ticket),
   );
   assert.ok(!JSON.stringify(withoutCommands).includes(f.config.data_dir));
-  assert.ok(!serialized.includes(direct.description));
+  assert.ok(!serialized.includes(firstIssue.description));
   assert.ok(!serialized.includes("threadId"));
   f.machine.stop(true);
   await f.machine.drain();
