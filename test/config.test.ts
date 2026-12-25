@@ -298,17 +298,27 @@ test("Lead and Implementation labels override only selected fields on the origin
     "Implementation reasoning/high",
     "Implementation reasoning/ultra",
   ];
-  assert.throws(
-    () => stageRoute(config, app, "lead", badImplementationLabels),
-    /Conflicting Implementation reasoning/,
-  );
-  assert.deepEqual(
-    stageRoute(config, app, "lead", [
-      "Symphony mode/Direct",
+  for (const modes of [
+    [],
+    ["Symphony mode/Direct"],
+    ["Delegated"],
+    ["Direct"],
+    ["Symphony mode/Delegated"],
+  ]) {
+    assert.deepEqual(
+      stageRoute(config, app, "lead", [...modes, ...labels]),
+      stageRoute(config, app, "lead", labels),
+    );
+    const route = stageRoute(config, app, "lead", [
+      ...modes,
       ...badImplementationLabels,
-    ]),
-    pinned,
-  );
+    ]);
+    assert.equal(route.implementation, undefined);
+    assert.match(
+      route.unavailableImplementation!.reason,
+      /Conflicting Implementation reasoning/,
+    );
+  }
   assert.throws(
     () => stageRoute(config, app, "lead", ["Lead reasoning/low"]),
     /Lead reasoning label conflicts.*agents\.lead\.model/,
@@ -347,8 +357,10 @@ test("project routing rejects unsupported settings and shared merge route confli
       }),
     );
   await write({ lead: neon, implementation: { provider: "codex" } });
-  assert.throws(
-    () => loadConfig(file),
+  const config = loadConfig(file);
+  assert.match(
+    stageRoute(config, config.repositories[0], "lead")
+      .unavailableImplementation!.reason,
     /agents\.implementation\.provider.*agents\.lead\.provider/,
   );
   await write({ review: { ...neon, speed: "fast" } });

@@ -87,7 +87,7 @@ export const dashboardPage: string = String.raw`<!doctype html>
     .column-empty { margin: 0; padding: 12px 0; color: #7a8799; font-size: 11px; text-align: center; }
     .ticket-list { display: grid; grid-auto-rows: max-content; gap: 8px; max-height: 1000px; overflow-y: auto; list-style: none; padding: 0; margin: 0; }
     .ticket { min-width: 0; padding: 11px; border: 1px solid #dfe6ee; border-radius: 7px; background: #fff; }
-    .ticket-topline { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: 5px; }
+    .ticket-topline { margin-bottom: 5px; }
     .ticket-link { font-size: 11px; font-weight: 650; text-decoration: none; overflow-wrap: anywhere; }
     .ticket-link[href]:hover { text-decoration: underline; }
     .ticket-title { margin: 0; font-size: 12px; font-weight: 550; line-height: 1.65; overflow-wrap: anywhere; }
@@ -100,7 +100,6 @@ export const dashboardPage: string = String.raw`<!doctype html>
     .ticket-tags { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 7px; }
     .ticket-times { margin-top: 6px; color: var(--muted); font-size: 10px; line-height: 1.8; }
     .tag { display: inline-flex; align-items: center; border-radius: 4px; padding: 1px 5px; color: #5e6a7b; background: #f0f3f7; font-size: 10px; font-weight: 500; line-height: 1.6; }
-    .tag.mode { color: #5269a0; background: #eef2fb; }
     .tag.human-review { color: #87540d; background: #fff0cd; border: 1px solid #f1d591; font-weight: 650; }
     .tag.no-auto-pickup { color: #684b85; background: #f3eef8; border: 1px solid #dfd2eb; }
     .session { margin-top: 8px; border-top: 1px solid var(--line); padding-top: 7px; }
@@ -386,7 +385,6 @@ export const dashboardPage: string = String.raw`<!doctype html>
       const root = element('li', 'ticket');
       const topline = element('div', 'ticket-topline');
       const link = element('a', 'ticket-link');
-      const mode = element('span', 'tag mode');
       const role = element('span', 'tag');
       const state = element('span', 'tag');
       const agentStatus = element('span', 'tag agent-status');
@@ -425,13 +423,13 @@ export const dashboardPage: string = String.raw`<!doctype html>
       copyRow.append(copy, copyStatus);
       const sessionLabel = element('summary', '', '接手 session');
       session.append(sessionLabel, command, copyRow);
-      topline.append(link, mode);
+      topline.append(link);
       statuses.append(state, agentStatus);
       tags.append(role, humanReview, noAutoPickup);
       times.append(started, completed, blocked);
       root.append(topline, title, statuses, tags, times, session);
       return {
-        root, link, mode, role, state, agentStatus, humanReview, noAutoPickup, title, tags, times,
+        root, link, role, state, agentStatus, humanReview, noAutoPickup, title, tags, times,
         started, completed, blocked, session, sessionLabel, command, copyStatus
       };
     }
@@ -440,8 +438,6 @@ export const dashboardPage: string = String.raw`<!doctype html>
       setText(view.link, ticket.identifier || ticket.id);
       setLink(view.link, ticket.url);
       setText(view.title, ticket.title);
-      setText(view.mode, ticket.mode);
-      view.mode.hidden = ticket.mode == null;
       const active = ticket.agentStatus === 'running';
       setText(view.role, ticket.role === 'review' ? '審查中' : '執行中');
       view.role.hidden = !active || ticket.role == null;

@@ -159,7 +159,6 @@ test("Antigravity worker resumes the assigned conversation in its ticket worktre
       model: "gemini-4-neon",
       reasoning: "high",
       outputFormat: "json",
-      direct: false,
       implementation: { model: "gemini-4-carbon", reasoning: "medium" },
       prompt: `${command.input.prompt} Work in ${JSON.stringify(masterWorkspace)}.`,
       developerInstructions: `Review ${JSON.stringify(command.paths.workflow)}.`,
@@ -192,7 +191,6 @@ test("Antigravity worker resumes the assigned conversation in its ticket worktre
         assert.equal(input.role, "execution");
         assert.equal(input.model, assignment.input.model);
         assert.equal(input.reasoning, assignment.input.reasoning);
-        assert.equal(input.direct, false);
         assert.deepEqual(input.implementation, assignment.input.implementation);
         assert.equal(
           input.prompt,

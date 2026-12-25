@@ -74,7 +74,9 @@ const codexSettings = z
     args: z.array(z.string()).default(["app-server", "--listen", "stdio://"]),
     workflow: z.string().default("~/.agents/workflows/WORKFLOW.md"),
     lead: role.prefault({}),
-    implementation: role.prefault({}),
+    implementation: role
+      .extend({ reasoning: z.string().default("xhigh") })
+      .prefault({}),
     review: role.prefault({}),
     maintenance: role.prefault({}),
   })
@@ -166,6 +168,11 @@ type AgentSelection = { model: string; reasoning: string };
 export type AgentRoute = AgentSelection & {
   provider: z.infer<typeof provider>;
   implementation?: AgentSelection;
+  // Keep an invalid default available for a per-ticket correction on resume.
+  unavailableImplementation?: {
+    reason: string;
+    settings: AgentSelection & { provider?: AgentRoute["provider"] };
+  };
 };
 export function expand(p: string, base = process.cwd()): string {
   return resolve(
@@ -365,29 +372,42 @@ function resolveStage(
   );
   if (stage !== "lead") return { provider, ...selection };
 
-  const impl = pinned ? undefined : r?.agents?.implementation;
+  const impl = pinned
+    ? pinned.unavailableImplementation?.settings
+    : r?.agents?.implementation;
   const implementation = roleDefaults(
     provider,
     pinned?.implementation ?? impl,
     provider === "codex" ? c.codex.implementation : defaults,
   );
-  if (labels.includes("Symphony mode/Direct") || labels.includes("Direct"))
-    return { provider, ...selection, implementation };
-  if (impl?.provider && impl.provider !== provider)
-    throw new Error(
-      `${path}.implementation.provider must match ${path}.lead.provider`,
-    );
-  return {
-    provider,
-    ...selection,
-    implementation: validateSelection(
+  // Invalid worker settings must not prevent a Lead from completing the work.
+  try {
+    if (impl?.provider && impl.provider !== provider)
+      throw new Error(
+        `${path}.implementation.provider must match ${path}.lead.provider`,
+      );
+    return {
       provider,
-      implementation,
-      `${path}.implementation`,
-      labels,
-      "Implementation",
-    ),
-  };
+      ...selection,
+      implementation: validateSelection(
+        provider,
+        implementation,
+        `${path}.implementation`,
+        labels,
+        "Implementation",
+      ),
+    };
+  } catch (error) {
+    if (!(error instanceof Error)) throw error;
+    return {
+      provider,
+      ...selection,
+      unavailableImplementation: {
+        reason: error.message,
+        settings: { ...implementation, provider: impl?.provider },
+      },
+    };
+  }
 }
 
 export function stageRoute(

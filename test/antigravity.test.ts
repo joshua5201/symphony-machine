@@ -169,131 +169,278 @@ function toolResult(
   };
 }
 
-const workerMember = {
-  name: "implementation",
+const lead = { role: "execution" as const, implementation };
+
+const add = (name: string, model = implementation.model) =>
+  toolResult(
+    "swarm",
+    { action: "add", name, model: implementation.model },
+    {
+      status: "added",
+      name,
+      model,
+      conversation_id: `${name}-conversation`,
+    },
+  );
+const member = (
+  name: string,
+  lastPost: number,
+  model = implementation.model,
+) => ({
+  name,
   role: "worker",
-  model: implementation.model,
+  model,
   killed: false,
-  last_post_seq: 2,
+  last_post_seq: lastPost,
+});
+const status = (...members: Record<string, unknown>[]) =>
+  toolResult("swarm", { action: "status" }, { members });
+const board = (...messages: Record<string, unknown>[]) =>
+  toolResult("read_board", { since: 0, channel: "*" }, { messages });
+const assignment = {
+  seq: 3,
+  agent: "parser",
+  text: "@helper [symphony-assignment smoke] Check the parser",
 };
-const workerAdded = toolResult(
-  "swarm",
-  { action: "add", name: "implementation", model: implementation.model },
-  {
-    status: "added",
-    name: "implementation",
-    model: implementation.model,
-    conversation_id: "worker-conversation",
-  },
-);
-const workerRoster = toolResult(
-  "swarm",
-  { action: "status" },
-  { members: [workerMember] },
-);
-const completion = {
+const parserBrief = {
   seq: 2,
-  agent: "implementation",
-  text: "@coordinator [symphony-implementation-complete] WORKER_OK",
+  agent: "coordinator",
+  text: "@parser [symphony-assignment parse] Fix the parser",
 };
-const workerBoard = toolResult(
-  "read_board",
-  { since: 0 },
-  { messages: [completion] },
+const helperReport = {
+  seq: 4,
+  agent: "helper",
+  text: "@parser [symphony-complete smoke] Smoke test passed",
+};
+const parserReport = {
+  seq: 5,
+  agent: "parser",
+  text: "@coordinator [symphony-complete parse] Parser tests passed",
+};
+const testerBrief = {
+  seq: 6,
+  agent: "coordinator",
+  text: "@tester [symphony-assignment verify] Verify the diff",
+};
+const testerReport = {
+  seq: 7,
+  agent: "tester",
+  text: "@coordinator [symphony-complete verify] Expected behavior verified",
+};
+
+const completeRoster = status(
+  member("parser", 5),
+  member("helper", 4),
+  member("tester", 7),
+);
+const completeBoard = board(
+  parserBrief,
+  assignment,
+  helperReport,
+  parserReport,
+  testerBrief,
+  testerReport,
 );
 
-test("accepts a delegated swarm only after a matching worker reports completion", async (t) => {
-  const { input, runner, calls } = await fixture(t, {
-    events: [workerAdded, workerBoard, workerRoster],
-  });
+test("runs without worker evidence or worker preflight when the Lead works alone", async (t) => {
+  const { input, runner, calls } = await fixture(t);
   assert.equal(
-    (await runner.run({ ...input, implementation })).outcome,
+    (
+      await runner.run({
+        ...input,
+        ...lead,
+        implementation: { model: "unavailable-model", reasoning: "bogus" },
+      })
+    ).outcome,
     "completed",
   );
-  const [leadProbe, workerProbe, dispatch] = await calls();
-  assert.ok(leadProbe.args.includes("--print=/model"));
-  assert.ok(workerProbe.args.includes("--print=/model"));
-  assert.equal(
-    workerProbe.args[workerProbe.args.indexOf("--model") + 1],
-    implementation.model,
-  );
-  assert.equal(
-    workerProbe.args[workerProbe.args.indexOf("--effort") + 1],
-    implementation.reasoning,
-  );
-  assert.ok(dispatch.args.some((arg) => arg.startsWith("--print=/swarm ")));
+  const [probe, dispatch] = await calls();
+  assert.equal((await calls()).length, 2);
+  assert.ok(probe.args.includes("--print=/model"));
+  const prompt = dispatch.args.find((arg) => arg.startsWith("--print=/swarm "));
+  assert.match(prompt ?? "", /worker model and reasoning are unavailable/);
   assert.ok(!dispatch.args.includes("--disable-slash-commands"));
 });
 
-test("uses roster and board evidence from the same resumed swarm", async (t) => {
+test("accepts work assigned mid-run to several workers and a nested helper", async (t) => {
+  const { input, runner, calls } = await fixture(t, {
+    events: [
+      toolResult("grep_search", {}, {}),
+      add("parser"),
+      add("tester"),
+      completeBoard,
+      completeRoster,
+    ],
+  });
+  assert.equal((await runner.run({ ...input, ...lead })).outcome, "completed");
+  const [, dispatch] = await calls();
+  assert.match(
+    dispatch.args.find((arg) => arg.startsWith("--print=/swarm ")) ?? "",
+    /explicit model ID gemini-4-hydrogen-low/,
+  );
+});
+
+test("resumes the same swarm with its existing assignments and reports", async (t) => {
   const { input, runner } = await fixture(t, {
-    events: [workerRoster, workerBoard],
+    events: [completeRoster, completeBoard],
   });
   const result = await runner.run({
     ...input,
-    implementation,
+    ...lead,
     threadId: "saved-conversation",
   });
   assert.equal(result.outcome, "completed");
   assert.equal(result.threadId, "saved-conversation");
 });
 
-test("rejects delegated completion without actual matching swarm evidence", async (t) => {
-  for (const events of [
-    [],
-    [workerAdded, workerRoster],
-    [workerAdded, workerBoard],
-    [
-      workerAdded,
-      workerBoard,
+test("accepts a resumed Lead with a confirmed empty swarm", async (t) => {
+  const { input, runner } = await fixture(t, {
+    events: [
       toolResult(
         "swarm",
         { action: "status" },
-        {
-          members: [{ ...workerMember, model: "gemini-4-hydrogen-medium" }],
-        },
+        { status: "no swarm yet; add a worker to start one" },
       ),
     ],
+  });
+  assert.equal(
+    (await runner.run({ ...input, ...lead, threadId: "saved-conversation" }))
+      .outcome,
+    "completed",
+  );
+});
+
+test("retains evidence from an existing single-worker conversation", async (t) => {
+  const { input, runner } = await fixture(t, {
+    events: [
+      status(member("implementation", 2)),
+      board({
+        seq: 2,
+        agent: "implementation",
+        text: "@coordinator [symphony-implementation-complete] Verified",
+      }),
+    ],
+  });
+  assert.equal(
+    (await runner.run({ ...input, ...lead, threadId: "saved-conversation" }))
+      .outcome,
+    "completed",
+  );
+});
+
+test("rejects a saved conversation that skips swarm evidence", async (t) => {
+  const { input, runner } = await fixture(t, {
+    init: {
+      init: {
+        model: "gemini-4-neon-high",
+        expanded_commands: [],
+        permission_mode: "request-review",
+      },
+    },
+  });
+  const result = await runner.run({
+    ...input,
+    ...lead,
+    threadId: "saved-conversation",
+  });
+  assert.equal(result.outcome, "failed");
+  assert.match(result.error ?? "", /did not verify the swarm/);
+});
+
+test("rejects unfinished work, disguised or stale evidence, and model substitutions", async (t) => {
+  for (const events of [
+    [add("parser")],
+    [add("parser"), status(member("parser", 5)), board(parserBrief)],
     [
-      workerAdded,
-      workerRoster,
-      toolResult(
-        "read_board",
-        { since: 0 },
-        {
-          messages: [{ ...completion, agent: "coordinator" }],
-        },
-      ),
+      add("parser"),
+      status(member("parser", 5)),
+      board(parserBrief, { ...parserReport, agent: "coordinator" }),
     ],
     [
-      workerAdded,
-      workerRoster,
-      toolResult(
-        "read_board",
-        { since: 0 },
-        {
-          messages: [{ ...completion, seq: 1 }],
-        },
-      ),
+      add("parser"),
+      status(member("parser", 6)),
+      board(parserBrief, parserReport),
+    ],
+    [
+      add("parser"),
+      status({ ...member("parser", 5), last_post_seq: undefined }),
+      board(parserBrief, parserReport),
+    ],
+    [
+      add("parser"),
+      status({ ...member("parser", 5), killed: true }),
+      board(parserBrief, parserReport),
+    ],
+    [
+      add("parser"),
+      status(member("parser", 5)),
+      board(parserBrief, {
+        ...parserReport,
+        text: "@coordinator [symphony-complete parse]",
+      }),
+    ],
+    [
+      add("parser"),
+      status(member("parser", 5, "gemini-4-hydrogen-medium")),
+      board(parserBrief, parserReport),
+    ],
+    [
+      add("parser", "gemini-4-hydrogen-medium"),
+      status(member("parser", 5)),
+      board(parserBrief, parserReport),
+    ],
+    [
+      add("parser"),
+      status(member("parser", 5), member("helper", 4)),
+      board(parserBrief, assignment, parserReport),
+    ],
+    [
+      add("parser"),
+      status(member("parser", 5)),
+      board(parserBrief, { ...parserBrief, seq: 3 }, parserReport),
     ],
   ]) {
     const { input, runner } = await fixture(t, { events });
-    const result = await runner.run({ ...input, implementation });
+    const result = await runner.run({ ...input, ...lead });
     assert.equal(result.outcome, "failed");
-    assert.match(result.error ?? "", /configured Implementation worker/);
+    assert.match(result.error ?? "", /did not verify the swarm/);
   }
 });
 
-test("rejects a delegated launch when the CLI did not expand the swarm command", async (t) => {
+test("an earlier report cannot verify a reassigned task", async (t) => {
+  const retry = {
+    seq: 8,
+    agent: "coordinator",
+    text: "@parser [symphony-reassign parse] Check the revised parser",
+  };
+  const posted = toolResult("post_message", { text: retry.text }, {});
+  for (const completed of [false, true]) {
+    const later = completed ? [{ ...parserReport, seq: 9 }] : [];
+    const { input, runner } = await fixture(t, {
+      events: [
+        add("parser"),
+        posted,
+        status(member("parser", completed ? 9 : 5)),
+        board(parserBrief, parserReport, retry, ...later),
+      ],
+    });
+    assert.equal(
+      (await runner.run({ ...input, ...lead })).outcome,
+      completed ? "completed" : "failed",
+    );
+  }
+});
+
+test("preserves an interrupted swarm conversation without accepting unfinished work", async (t) => {
   const { input, runner } = await fixture(t, {
-    init: {
-      init: { expanded_commands: [], permission_mode: "request-review" },
-    },
-    events: [workerAdded, workerBoard, workerRoster],
+    events: [add("parser")],
+    result: { status: "INTERRUPTED" },
   });
-  const result = await runner.run({ ...input, implementation });
-  assert.equal(result.outcome, "failed");
-  assert.match(result.error ?? "", /could not launch a headless swarm/);
+  assert.deepEqual(await runner.run({ ...input, ...lead }), {
+    threadId: "new-turn",
+    outcome: "interrupted",
+    error: "Antigravity interrupted the run",
+  });
 });
 
 test("rejects model and effort substitutions before sending a prompt", async (t) => {
@@ -302,7 +449,7 @@ test("rejects model and effort substitutions before sending a prompt", async (t)
     { id: "gemini-4-hydrogen-high", effort: "high" },
   ]) {
     const { input, runner, calls } = await fixture(t, { preflightModel });
-    const result = await runner.run({ ...input, implementation });
+    const result = await runner.run({ ...input, ...lead });
     assert.equal(result.outcome, "failed");
     assert.match(
       result.error ?? "",
@@ -310,19 +457,6 @@ test("rejects model and effort substitutions before sending a prompt", async (t)
     );
     assert.equal((await calls()).length, 1);
   }
-});
-
-test("Direct uses the configured Lead model without a swarm or worker preflight", async (t) => {
-  const { input, runner, calls } = await fixture(t);
-  assert.equal(
-    (await runner.run({ ...input, implementation, direct: true })).outcome,
-    "completed",
-  );
-  const [probe, dispatch] = await calls();
-  assert.equal((await calls()).length, 2);
-  assert.ok(probe.args.includes("--print=/model"));
-  assert.ok(dispatch.args.includes("--disable-slash-commands"));
-  assert.ok(!dispatch.args.some((arg) => arg.startsWith("--print=/swarm ")));
 });
 
 test("gives the reviewer read-only Linear access and a GitHub COMMENT review command", async (t) => {

@@ -1,1 +1,0 @@
-Delegated mode. Use Antigravity swarm to assign implementation to workers using model {{model}} with {{reasoning}} effort. Verify and record the actual worker model and effort in the workpad. If unavailable or not honored, report the blocker; do not switch models or implement directly.

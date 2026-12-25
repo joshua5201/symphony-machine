@@ -1,6 +1,6 @@
 # Symphony workflow
 
-本檔是 Symphony Machine 維護的正式中文 workflow，定義實際採用的流程、模式與分工。明確呼叫 Symphony skill 或由 runner 派工時啟用。對外的 Linear 狀態與交接語意以 [Linear interface contract](LINEAR-CONTRACT.md) 為準。
+本檔是 Symphony Machine 維護的正式中文 workflow，定義實際採用的流程與分工。明確呼叫 Symphony skill 或由 runner 派工時啟用。對外的 Linear 狀態與交接語意以 [Linear interface contract](LINEAR-CONTRACT.md) 為準。
 
 ## 共通フレーム與分工
 
@@ -18,7 +18,7 @@
 | intake | [システム要件定義〜ソフトウェア要件定義](#intake)：系統要件定義釐清整體需要達成的行為與條件；系統方式設計釐清人、硬體、OS 與各軟體的分工，以及系統之間、人與系統如何溝通；軟體要件定義確定各軟體對外必須提供的行為與互動，例如人與 app、backend 與 database 的互動。 | 人類／額外授權的 Intake agent；人類核准 |
 | plan | [ソフトウェア方式設計](#plan)：在已確認要件下，設計軟體內各元件如何協作達成要件，包括元件責任、API／interface、資料與控制流、validation 與邊界值處理。 | Lead |
 | design | [必要的 UI／Figma 設計](#design)：將已確認的互動與概念具體化為畫面及實作資訊。 | Lead |
-| implement | [ソフトウェア詳細設計、実装、test](#implement)：依 plan 完成元件內部的詳細設計、程式碼、測試與修正。 | Implementation；direct 時為 Lead |
+| implement | [ソフトウェア詳細設計、実装、test](#implement)：依 plan 完成元件內部的詳細設計、程式碼、測試與修正。 | Lead／受派的 Implementation |
 | verify | [驗證與 review](#verify)：Lead 完成自查與驗證證據，獨立 Code Reviewer 正式審查 PR。 | Lead／Code Reviewer |
 | publish | [交付](#publish)：交付可審查成果、完成 review 後交給 merge 流程，維護 PR／issue 狀態。 | Lead／Code Reviewer；依政策需要時由人類審查 |
 | resume | [阻礙與續做](#resume)：整理待決事項與恢復點，依人類決定續做。 | Lead／人類 |
@@ -40,6 +40,14 @@
 - 應完整交付 contract；planning／review 不應追加未承諾的品質要求。工程嚴謹程度依實際影響決定。
 - 依變更規模記錄需求與驗證依據。簡單修改可直接引用既有決定，精簡 plan。
 - 人類／Lead 可在任何階段加入重要 implementation notes，區分已定約束、建議、未解問題；不因階段名稱把重要決策留給 implementation agent 猜。
+
+### 逐項記錄來源與確認
+
+從 Intake 到 review／resume，REQ、DES（含 plan、UI 與重要詳細設計決策）、AC、約束、重要 notes、待決問題與回答都要逐項標記 `source=user` 或 `source=agent`，並附上對應訊息、規格條款、決策紀錄或設計理由。來源看內容由誰提出，agent 代筆或人類轉述不改變來源。一項混有兩方的決策時拆成各自可引用的項目；交接與續做沿用原 ID（若有）或連結。舊資料缺乏來源證據時標記 `source=待查`，只在影響契約時釐清，不全面回填。
+
+另行記錄確認狀態與依據，例如「提案」「工程裁量」「待決」或「人類已核准」及其訊息、適用範圍與版本。整份契約獲准後，內部設計仍依工程裁量；若人類明確採納 agent 方案為必要約束，該項保留 `source=agent`，另記核准依據。Lead 可在契約內修訂工程選擇並更新追溯，改動已核准的必要約束依 [resume](#resume) 升級。
+
+例如 `REQ-001 · source=user · 已核准` 要求重試同一筆匯入只保留一筆資料。`DES-001 → REQ-001 · source=agent · 工程裁量` 選用資料庫唯一鍵，`AC-001 → REQ-001 · source=agent` 驗證重試後的筆數。Lead 接手後可改用能保證同一結果的原子條件寫入，更新 DES 與驗證證據；Reviewer 依要件與證據審查。若人類另在 Linear 明確要求必須使用唯一鍵，保留 DES 的原始來源並連到該核准；此後替換唯一鍵要先取得人類決定。
 
 ## setup
 
@@ -65,7 +73,7 @@ Runner 的 headless session 使用 launcher 指定的官方 Linear MCP 取代 De
 
 開發新功能時，若目前 branch 是先前其他 task 留下、與本次工作無關的 branch，預設應保留既有工作後回到 default branch，從 remote 取得最新 baseline（例如在 `main` 上 fast-forward 到最新 `origin/main`），再建立或切換到本次 task 的 branch。若是續做同一 task／PR、stacked PR 有指定 base、repo 規則另有要求，或人類明確指定沿用目前 branch，則依該脈絡選擇 baseline。遇到未提交變更、無法 fast-forward、remote 不可用或 branch ownership 不明時，先保護既有工作並查清狀態；不得覆蓋、丟棄或把其他 task 的變更混入本次成果，必要時依 `resume` 升級。
 
-### 執行模式與模型
+### 派工與模型
 
 | Role | Default model | Reasoning |
 | --- | --- | --- |
@@ -76,21 +84,22 @@ Runner 的 headless session 使用 launcher 指定的官方 Linear MCP 取代 De
 
 模型是預設，不是角色限制。由低到高套用：共用預設 → project override → Linear ticket label → 本次 prompt／人類明確指示；只覆蓋指定欄位。Evaluation 指定是有效 override，不需再核准同一選擇。派工時傳入實際解析後的 model／reasoning；組合不受工具支援時回報，不默默換回預設。
 
-手動 Antigravity 使用該平台的角色預設。Intake／Lead 沿用人類選定的 session，Implementation 依使用者的 Gemini 派工設定。Code Reviewer 預設使用 `inherit`，沿用目前 Execute session 的模型與推理深度，以全新 context 審查。若本次明確指定 Reviewer 設定，依該指示派工。Runner 的角色設定依 launcher。每個 project 可分別設定 Lead、Review 與 Merge 規劃的工具、模型及推理深度。Implementation 沿用 Lead 平台，delegated 時依派工設定選模型及推理深度；Antigravity Lead 透過 swarm 派工並核對實際設定，無法採用時回報。既有 session 沿用原工具與執行主機。
+手動 Antigravity 使用該平台的角色預設。Intake／Lead 沿用人類選定的 session，Implementation 依使用者的 Gemini 派工設定。Code Reviewer 預設使用 `inherit`，沿用目前 Execute session 的模型與推理深度，以全新 context 審查。若本次明確指定 Reviewer 設定，依該指示派工。Runner 的角色設定依 launcher。每個 project 可分別設定 Lead、Review 與 Merge 規劃的工具、模型及推理深度。Implementation 沿用 Lead 平台。既有 session 沿用原工具與執行主機。
 
 Linear ticket 可用下列互斥 label groups 保存 task override；每組都可省略，只在需要覆蓋繼承值時套用：
 
-- `Symphony mode/Direct`
 - `Lead model/<model-id>`
 - `Lead reasoning/<level>`
 - `Implementation model/<model-id>`
 - `Implementation reasoning/<level>`
 
-沒有 `Symphony mode/Direct` 時採 delegated；不另設 delegated label。Intake 可依派工成本、Lead ownership／工具需求與可用 Implementation 能力決定是否標記 Direct，但 label 記錄的是解析後的執行指示，不需把判斷理由編入 label 名稱。人類直接將 ticket 放入 Todo 而未經 Intake 時，沒有這些 labels 仍是有效輸入並沿用預設。Ticket scope 實質變更時，Intake／人類應重新評估相關 labels。
+舊的 `Direct` 與 `Delegated` 標籤（含 `Symphony mode/` 群組前綴）一律忽略，保留 Linear 歷史資料。人類直接將 ticket 放入 Todo 而未經 Intake 時，可省略所有模型與推理設定標籤，沿用預設。Ticket scope 實質變更時，Intake／人類應重新評估相關設定。
 
 第一階段由人類 trigger Intake／Lead，使用人類選定的 session；讀取本檔或 Lead labels 不會切換正在執行的模型。Execute 應核對有效 Lead model／reasoning 與目前 session，在 workpad 簡記實際值、期望值與來源，避免把未生效的設定寫成已生效。若需要精確的 Lead 選擇，應由人類／launcher 以該設定啟動 session。
 
-`symphony-execute` 在規劃前讀取 ticket labels 與本次 prompt，解析有效 mode 與 role settings。Direct 由目前 Lead 完成實作，不派 Implementation worker，也不使用 Implementation model／reasoning；delegated 時 Lead 必須把解析後的 Implementation model／reasoning 實際傳給 implementation agent。未知值、互斥設定衝突或工具不支援的組合應回報，不默默換回預設。模式與模型選擇分開；Execute 不因 task 大小自行改 mode，也不自行覆寫 Intake／人類的 routing 決定。Direct 省略 Implementation worker handoff／等待，沿用相同 scope、驗證、workpad 與授權邊界；正式 code review 仍交給未參與本次實作的獨立 Code Reviewer。
+`symphony-execute` 依 ticket labels 與本次 prompt 核對 Lead 設定，實際選擇派工時才需核對適用的 Implementation 設定並傳入 model／reasoning。只在相關角色被使用時處理未知值、互斥設定衝突與工具不支援的組合。未使用的 Implementation 設定不阻擋 Lead 自行完成。
+
+手動與 runner 的 agent 可依工作自行決定是否派工，也可在途中派工、派多名 agent 或由受派 agent 再派工。使用平台提供的工具（如 Codex subagent 或 Antigravity `swarm`），遵守適用指示、既有授權／唯讀範圍及並行上限。每次派工都沿用受派工作的權限與範圍。Lead 始終負責交付，正式 code review 仍由未參與本次實作的獨立 Code Reviewer 完成。
 
 ## Linear 狀態與交接
 
@@ -130,14 +139,14 @@ Linear ticket 可用下列互斥 label groups 保存 task override；每組都�
 每條要件記錄：
 
 - ID、層級（系統／軟體）、類型（機能／非機能／約束）、負責邊界與要求內容；一條要件表達一個可獨立判定的義務。
-- 來源連結／訊息或既有規格的版本與條款、需求理由，以及確認狀態。由上層要件推導時列出父 ID；工程提案與假設不得標成已核准。
+- 依「逐項記錄來源與確認」標記提出者、依據、需求理由及確認狀態。由上層要件推導時列出父 ID。
 - 適用角色、前提／觸發、可觀察結果與必要的例外／邊界條件；無關欄位可略去，但不得略去判定結果所需資訊。
 - 驗收條件與對應 `AC-001` 等穩定 ID、驗證方法及所需環境／資料／責任人；一個 AC 可驗證多條要件，但須逐一列出。
 - 優先順序、依賴與已核准取捨；若有未解問題，連到 `Q-001` 等待決項，記錄影響、待誰回答與解除條件。
 
 Intake 宣告完成前必須確認：每條適用要件有來源、明確內容與可判定的驗收條件；跨要件無未解衝突；範圍、責任、必要依賴與可行性風險已交代；系統方式設計能追溯要件；人類核准範圍與契約版本已記錄。影響範圍、行為、非機能標準或驗收的待決問題不得帶進 Todo。可延後的事項須由人類明確同意移出本次範圍或另立調查／後續 ticket，並記錄影響與依賴；不得把本次不可缺的要件改稱後續改善而宣告 ready。可由 Execute 決定的內部設計選擇須明確標為工程裁量，不視為要件缺口。
 
-Intake 應依 setup 的規則評估執行模式及 Lead／Implementation model 與 reasoning。只有需要覆蓋 project／共用預設時才加入相應 Linear label；delegated 與各角色預設值不需額外標記。這些 labels 是 Execute 的 durable task instructions，仍受本次 prompt／人類明確指示覆蓋。
+Intake 依 setup 的規則記錄 Lead／Implementation model 與 reasoning。只有需要覆蓋 project／共用預設時才加入相應 Linear label；本次 prompt／人類明確指示仍可覆蓋。
 
 UI 行為、概念方向與已定約束於此整理，簡單修改用文字即可；需要設計素材時可引用 Lead 製作的 Figma temp page、生成 image 或既有畫面加註。是否要求 owner 查看依上述明確要求規則，不把概念稿或後續介面驗收設為預設人工 gate。概念稿不要求像素精確，Placeholder 不自動成為需求。
 
@@ -153,19 +162,19 @@ Plan 放在 Linear workpad，依需要交代範圍、必要實作方向、baseli
 
 ### 端到端追溯（必走）
 
-Intake 負責要件來源、層級推導及系統方式設計的對應；Execute 的 Lead 維護其後的設計、實作與驗證對應。每個方式設計項目使用穩定 ID（例如 `DES-001`），至少記錄設計內容、對應 REQ ID、選擇理由與適用約束。涵蓋責任分配、元件、介面、資料／控制流、狀態、失敗處理與非機能措施；UI 設計及重要詳細設計決策沿用同樣規則。純粹的內部實作細節可透過所屬 DES 間接追溯，不要求每行程式或每個區域變數有 ID。
+Intake 負責要件來源、層級推導及系統方式設計的對應；Execute 的 Lead 維護其後的設計、實作與驗證對應。每個方式設計項目使用穩定 ID（例如 `DES-001`），記錄設計內容、對應 REQ ID、選擇理由與適用約束，並依「逐項記錄來源與確認」標記。涵蓋責任分配、元件、介面、資料／控制流、狀態、失敗處理與非機能措施；UI 設計及重要詳細設計決策沿用同樣規則。純粹的內部實作細節可透過所屬 DES 間接追溯，不要求每行程式或每個區域變數有 ID。
 
 每個設計決策都必須說明如何滿足所連的要件，不能只列一串 ID。必要的技術支援設計可連到它支援的 DES，再追到 REQ，記錄必要性；任何追不到要件的產品行為或品質承諾都須先釐清，不能以「工程改善」偷渡 scope。設計發現上層要件不足時，依 resume 升級，不自行補出已核准要件。
 
 Workpad 必須維護下列對照，可連到既有契約與成果而不複製內容；每條範圍內要件至少一列，多對多關係明列 ID：
 
-| 要件 ID／來源版本 | 設計 ID／位置與理由 | 實作／成果位置 | AC ID／驗證方法 | 證據／commit | 狀態／缺口 |
+| 要件 ID／契約版本 | 設計 ID／位置與理由 | 實作／成果位置 | AC ID／驗證方法 | 證據／commit | 驗證狀態／缺口 |
 | --- | --- | --- | --- | --- | --- |
 | `<issue-id>/REQ-001` → 契約條款 | `DES-001` → 設計段落 | 檔案／符號／文件／設計節點 | `AC-001` → 判定方法 | 測試結果／人工驗收紀錄及版本 | 未開始／進行中／通過／失敗／受阻 |
 
 在 plan 完成前補齊要件到設計與驗收的對應；實作與證據尚未產生時標示待完成，交付前補齊。不需要程式修改的要件也須記錄如何由既有能力、設定、操作或文件滿足，以及驗證依據。不得以空欄、全數勾選或「測試全綠」替代逐條判定。
 
-契約變更須記錄版本／日期、受影響 REQ／AC ID、變更前後、原因與人類決定來源；Lead 由對照表找出受影響的設計、實作與測試，更新 plan／handoff 並重驗受影響部分。舊證據保留但標示其適用版本，不得拿變更前的通過結果宣稱新版已滿足。
+契約變更須記錄版本／日期、受影響 REQ／AC ID、變更前後、原因、逐項來源與人類核准依據；Lead 由對照表找出受影響的設計、實作與測試，更新 plan／handoff 並重驗受影響部分。舊證據保留但標示其適用版本，不得拿變更前的通過結果宣稱新版已滿足。
 
 沿用已有授權；需求內的設計不因 plan 寫完就自動再等人類批准。影響產品結果、scope 或外部 authority 的新選擇交回人類，需等待時進 Blocked。
 
@@ -182,17 +191,13 @@ Implementation 的 Figma 輸入是唯讀，需要修改時回報 Lead。沒有�
 
 ## implement
 
-派工模式下，Lead 提供可續做的 handoff：`workflow: symphony`、本檔與 repo override 位置、workspace／branch／baseline、當前 plan 摘要與 workpad 連結、契約版本、負責的 REQ／DES／AC ID 與追溯表、必要契約／Figma 輸入、寫入範圍、驗證與交付條件、未解事項與升級觸發條件，以及適用 checkpoint／執行期限。模型解析依 setup。
+有派工時，派工者提供可續做的 handoff，包含 `workflow: symphony`、本檔與 repo override 位置、workspace／branch／baseline、當前 plan 摘要與 workpad 連結、契約版本、負責的 REQ／DES／AC ID 與追溯表、必要契約／Figma 輸入、寫入範圍、驗證與交付條件、未解事項與升級觸發條件，以及適用 checkpoint／執行期限。以 ID 或連結帶入原有項目的來源與確認紀錄。寫入範圍限於受派工作的工作區與檔案，模型解析依 setup。
 
-手動 delegated Execute 使用平台的派工工具（Codex subagent、Antigravity `swarm`），把可寫範圍限於受派 task 的工作區與檔案。Lead 收回成果後結束已完成的 worker。
+Lead 或受派的 Implementation 依已確認的指示與必要 plan，補足尚缺的ソフトウェア詳細設計（元件內部邏輯、資料結構與演算法），完成實作、合理測試及失敗修正。實作者逐項標記新的設計決策、notes 與待決事項，留下受影響的 REQ／DES／AC ID、實作位置、版本及驗證證據；有派工時回傳給派工者，由 Lead 更新追溯表。
 
-Implementation 依已確認的指示與必要 plan，補足尚缺的ソフトウェア詳細設計（元件內部邏輯、資料結構與演算法），完成實作、合理測試及失敗修正，回傳成果、版本、驗證結果與未解事項。重要未決事項回 Lead；Lead 可在 contract 內決定，需人類裁決或外部依賴時進 Blocked。
+發現不可行、矛盾、遺漏或無法驗收時，立即交 Lead 處理並停止依賴該未決選擇的實作。Lead 可在 contract 內決定，需人類裁決或外部依賴時進 Blocked；不得自行降低標準、改外部行為或用測試略過掩蓋缺口。
 
-Implementation 回報必須標明受影響的 REQ／DES／AC ID、實作位置與驗證證據，由 Lead 更新追溯表。發現不可行、矛盾、遺漏或無法驗收時立即回報 Lead，停止依賴該未決選擇的實作；不得自行降低標準、改外部行為或用測試略過掩蓋缺口。Direct 的 Lead 適用相同規則。
-
-Lead 在 worker 正常執行時等待完成、checkpoint、阻礙或約定期限，避免重複實作與無必要監工。可用工具支援的事件／分段等待；到期檢查是慢、阻礙或 hang，再決定延長、恢復或升級，不把定時醒來當成全面 review。
-
-Direct mode 由 Lead 執行同樣的實作責任，不派 worker。完成後仍做 verify。
+有派工時，派工者追蹤各項受派工作、實際模型設定、checkpoint 與成果證據；可在等待時處理不重疊的工作。中斷或到期時先查平台狀態與已有證據，再決定恢復、接手或升級。Lead 在送審前核對受派範圍與成果，包括再派工的部分，並結束已完成的 worker。失敗、中斷或缺證據的工作不能算完成；未派工時以 Lead 自身實作與驗證證據送審。
 
 ### 測試取捨
 
@@ -206,7 +211,7 @@ Implementation、Lead 自查與獨立 Code Reviewer 共用以下原則，repo �
 
 ### Lead 自查與驗證證據
 
-Lead 依下方「設計風險檢查」自查，讀取實際 change 與 evidence，確認 plan contract、外部 correctness、本次 code style 與合理 test coverage；Direct 也適用。這不取代下述獨立 Code Reviewer 的正式 review。測試應能辨識必要 contract 被破壞，不要求固定 coverage 百分比或所有測試類型。
+Lead 依下方「設計風險檢查」自查，讀取實際 change 與 evidence，確認 plan contract、外部 correctness、本次 code style 與合理 test coverage。測試應能辨識必要 contract 被破壞，不要求固定 coverage 百分比或所有測試類型。
 
 Lead 必須雙向核對追溯表：每條範圍內 REQ 都有相符的設計／實作與逐項 AC 證據，每項交付設計／行為也都能回到 REQ 或其必要技術支援理由。逐條核對非機能條件的量測環境與判準、必要失敗／邊界情境，以及證據對應的契約版本和 commit。未驗證、失敗或受阻明列，不以其他測試通過抵銷。發現規格本身不足依 resume 處理；實作未滿足既定要件則修正實作，不反向修改要件讓測試通過。
 
@@ -244,11 +249,11 @@ Lead 與獨立 Reviewer 依本輪變更沿實際呼叫路徑核對契約，先�
 
 ### 獨立 Code Reviewer
 
-每份 PR 都必須由未參與本次實作的 Code Reviewer 正式審查，包括 Direct。Runner 以獨立 review turn 接手；手動 Execute 由 Lead 依下節派工。Reviewer 不改程式、不 merge；修正與證據補齊交回原 Lead，通常沿用 branch／PR／workpad。
+每份 PR 都必須由未參與本次實作的 Code Reviewer 正式審查。Runner 以獨立 review turn 接手；手動 Execute 由 Lead 依下節派工。Reviewer 不改程式、不 merge；修正與證據補齊交回原 Lead，通常沿用 branch／PR／workpad。
 
 Reviewer 依「設計風險檢查」與「測試取捨」審查本輪範圍。首輪檢查完整 PR diff、已核准要件及直接受影響的既有 context，涵蓋：
 
-- 要件／功能 correctness、設計與 interface 的一致性。
+- 要件／功能 correctness、設計與 interface 的一致性。讀取逐項來源與確認依據；Lead 在契約內有證據支持的等效作法，即使偏離原 agent 提案，也不構成 blocker。若實作偏離人類明確核准為必要的約束，依實際缺口退回修正或按 resume 升級。
 - 錯誤處理、恢復及資料一致性。
 - 本次相關的安全、隱私與信任邊界。
 - 複雜度、可維護性，以及有意義且適當的測試與文件。
@@ -305,25 +310,25 @@ CI repair 在核准範圍內自行診斷、修復及驗證。環境問題修復�
 
 以下情況一經發現，必須記錄並處理，不等到 review 才揭露：要件彼此或與實際環境衝突；在已定技術、資源、成本或時程限制內無法達成；缺少會改變產品行為的規則／例外；非機能條件無法達成或無法判定；必要依賴、權限或驗收資源不可用；新證據推翻 Intake 假設；設計需要新增／改變要件或排除項。潛在風險尚未證實時可先做範圍內、可逆的查證，記錄方法與停止條件，不以無限嘗試延後升級。
 
-1. **定位與保留證據**：建立 `Q-...` 待決項，連到受影響 REQ／DES／AC ID 與契約版本；說明預期、實際發現、重現／證據及影響範圍。Intake 遺漏也照實記錄，不隱藏成一般實作問題。
+1. **定位與保留證據**：建立 `Q-...` 待決項，標記問題的提出者與待決狀態，連到受影響 REQ／DES／AC ID 與契約版本；說明預期、實際發現、重現／證據及影響範圍。Intake 遺漏也照實記錄，不隱藏成一般實作問題。
 2. **依決策權分流**：Implementation 先交 Lead。Lead 可自行處理 contract 內的演算法、元件內部安排或等效技術替代，記錄決策與追溯；影響 scope、外部行為、品質標準、驗收、既定約束或外部授權者，必須交人類決定。執行失敗若只需修正程式以滿足原要件，不要求重新核准。
 3. **提出可裁決方案**：說明保留原要件需要什麼、可行替代方案與對範圍／成本／時程／風險的影響、建議及需要人類回答的具體問題。沒有可行替代也須明說，不能臆造承諾。
 4. **隔離受阻工作並通知**：停止依賴未決答案的工作；可續做有明確邊界且不依賴該決定的已授權工作。必須依下段新增 Linear escalation comment 並更新 workpad；當 issue 必須等待人類或 dependency 才能推進時標為 Blocked。不得默認答案、降低驗收、擴張範圍或以既有核准代替新決策。
-5. **閉環恢復**：取得人類決定或 dependency 解除證據後，記錄回答、來源與待決項狀態；若改變 contract，同步契約版本、追溯表、plan、handoff 與必要 issue／依賴，再回適用階段重驗受影響部分。沒有回答不視為核准，不能僅因等待一段時間便恢復受阻工作。
+5. **閉環恢復**：取得人類決定或 dependency 解除證據後，逐項標記回答的提出者與依據，分開更新待決項的確認狀態及核准範圍；若改變 contract，同步契約版本、追溯表、plan、handoff 與必要 issue／依賴，再回適用階段重驗受影響部分。沒有回答不視為核准，不能僅因等待一段時間便恢復受阻工作。
 
 需要人類決定時，負責對外溝通的 agent 應除了在執行輸出說明，也在對應 Linear issue 新增 escalation comment，讓人類不開 terminal 仍能看到並回覆。Comment 應說清楚待決問題、必要背景、可行選項與建議（若有）、受阻範圍及恢復條件，並提及需要回覆的人類；同時將阻礙與 comment 連結摘要到 workpad，需等待時依 [Linear interface contract](LINEAR-CONTRACT.md) 的狀態語意處理。單純修改既有 workpad 或改 state 不取代這則待決通知；同一未解問題沿用討論串，有實質變化再補充。人類在 Linear 的決定應於 resume 時讀取並納入後續工作。Linear 寫入失敗時，輸出應明示尚未送達並保留待同步內容，不把本機輸出視為已通知人類。
 
 每個 issue 沿用一則 workpad comment，Lead 維護；Implementation 回報 checkpoint／成果，避免共同覆寫。按有意義的變化更新，不每個操作打 API。內容依工作需要包含：
 
-- 契約版本、要件來源／ID 對照、Plan／DES ID、必要 implementation notes、內部 task status／checkpoints。
+- 契約版本、REQ／DES／AC／Q ID 對照、逐項來源與確認紀錄、必要 implementation notes、內部 task status／checkpoints。
 - 要件 → 設計 → 實作 → 驗收證據的追溯表，以及變更影響與決定紀錄。
 - 驗證結果、對應 branch／PR／commit、附件／CI artifact 連結，以及 PR review／finding 處置連結。
 - Working memory：已定決策、重要發現、未解問題、下一步。
 - 阻礙原因、需要誰／哪個 dependency、解除條件與恢復點。
-- `workflow: symphony`、mode、有效 model override，讓接手者沿用同一流程。
+- `workflow: symphony`、適用的 model override；有派工時記錄各項受派範圍、狀態、恢復點與成果證據。
 
 這些是續做摘要而非完整思考；契約版本、追溯及已發生的要件變更／待決事項是必要內容，其他依工作適用性記錄。Repo 保存長期架構／介面／操作知識，task plan／memory 不需另外 doc commit。Linear 暫時不可用可保留本機暫存，恢復後同步回原 workpad，避免雙重權威。
 
-恢復時先讀最新 Linear state、workpad 與 PR feedback，再核對工作樹／commit；保留已完成工作，不把舊 plan 覆蓋人類新決定。原 session 不在時也應能從這些資訊接續。手動 Execute 進 In Review 時，由仍在執行的 Lead 完成上述審查交接。手動 session 中斷、或已因人類 gate／外部阻礙結束後，需要繼續 agent 工作時由人類再次觸發；結束後沒有背景監看。Runner session 由既有 polling 與恢復機制接手。
+恢復時先讀最新 Linear state、workpad 與 PR feedback，核對契約版本、各項來源與確認紀錄，再核對工作樹／commit。有受派工作時查其目前狀態與證據，再決定沿用、續做或重新安排。保留已完成工作及新的人類決定。原 session 不在時也應能從這些資訊接續。手動 Execute 進 In Review 時，由仍在執行的 Lead 完成上述審查交接。手動 session 中斷、或已因人類 gate／外部阻礙結束後，需要繼續 agent 工作時由人類再次觸發；結束後沒有背景監看。Runner session 由既有 polling 與恢復機制接手。
 
 Runner 遇到可辨識的暫時性 Codex 或 Antigravity 錯誤時，等該階段的一個輪詢間隔後用同一 session 重試一次。單票執行或審查失敗需要介入時，runner 依 Linear contract 交接到 Blocked。共用登入失效時，runner 暫停受影響範圍的派工並保留 Linear 狀態；登入後用 Resume 接回。原 session 無法載入時，在交接中提示 `new-session`，由人類指定換 thread。

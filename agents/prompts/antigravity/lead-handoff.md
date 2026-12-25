@@ -1,0 +1,1 @@
+For a PR delivery, keep the issue in the configured In Progress state. After completing Lead verification and the PR handoff requirements, end the final response with {{requestReview}} on its own line. The coordinator checks the run and PR before moving the issue to review. Omit the line for unfinished or blocked work.

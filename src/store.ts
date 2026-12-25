@@ -44,7 +44,7 @@ export type Job = {
     denials: number;
     postedDecision?: (typeof postedReviewDecisions)[number];
   };
-  // Persist before launching a delegated Lead, including across node reconnect.
+  // Persist before launching an Antigravity Lead, including across node reconnect.
   awaitingWorkerProof?: boolean;
   fingerprint?: string;
   transientRetryAt?: number;

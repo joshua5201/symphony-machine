@@ -82,7 +82,7 @@ Doctor checks prerequisites and connections without starting agent work. Leave t
 
 1. Create a code-change issue in the configured Linear project, with approved scope and clear acceptance criteria. This version delivers code through PRs; it does not execute non-code-only tickets.
 2. Move it to Todo when you want Symphony to start. Dependencies must be complete; `needs-human` and `no-auto-pickup` prevent automatic pickup.
-3. Follow progress in Linear, the dashboard, and the linked GitHub PR. The normal path is Todo → In Progress → In Review → Ready to merge → Done. Pickup uses polling, so it may take a few minutes.
+3. Follow progress in Linear, the dashboard, and the linked GitHub PR. The normal path is Todo → In Progress → In Review → Ready to merge → Done. Pickup uses polling, so it may take a few minutes. The Lead decides whether to bring in Implementation workers as the work progresses. Every PR gets independent review.
 4. Respond to requests marked `needs-human`. For a resolved decision in Blocked, remove the label and return the issue to Todo (or In Review for review-only work). Complete required human review or acceptance by moving the issue to Ready to merge.
 
 Eligible PRs merge in scheduled groups after review and required checks. With automatic merging enabled, the default group interval is 30 minutes, with a 5-minute observation window after successful target CI for each merge.
@@ -117,7 +117,7 @@ Edit the Markdown in [agents/prompts](agents/prompts) in the checkout running Sy
 
 - Lead uses `execution-instructions.md` and `execution.md`. Review, merge planning and maintenance share `common.md` and each adds its own stage template.
 - Review and maintenance select a first or incremental template. Each maintenance direction has a file under `maintenance/`.
-- The master prepares stage prompts and Antigravity handoff, GitHub and mode instructions. The host launching Antigravity reads `linear.md`, `planning.md`, `review.md`, `skill.md` and `swarm.md` under `antigravity/` as applicable. Update those files on the worker for remote runs.
+- The master prepares stage prompts, Antigravity handoff instructions, and GitHub instructions. The host launching Antigravity reads `linear.md`, `planning.md`, `review.md`, `skill.md` and `swarm.md` under `antigravity/` as applicable. Update those files on the worker for remote runs.
 
 Treat these files as trusted instructions. Keep the existing `{{name}}` placeholders in each file. Values are inserted literally once. A missing or empty file, unknown variable or omitted required placeholder fails that dispatch. Keep workflow policy in [WORKFLOW.md](agents/workflows/WORKFLOW.md).
 

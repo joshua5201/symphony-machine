@@ -1030,6 +1030,36 @@ test("symphony-execute delivers ordinary text while Lead owns Linear state and w
   assert.deepEqual(f.linear.comments, [{ id: task.id, body: delivery }]);
 });
 
+test("a Lead can work alone with unusable worker defaults and use a corrected ticket setting on resume", async (t) => {
+  const task = issue(1, { labels: ["Symphony mode/Delegated"] });
+  const f = await fixture(t, [task]);
+  f.config.repositories[0].agents = {
+    implementation: { reasoning: "invalid" },
+  };
+  await f.machine.tick(1000);
+  await until(() => f.codex.runs.length === 1);
+  const lead = f.codex.runs[0];
+  assert.equal(lead.input.implementation, undefined);
+  assert.match(lead.input.developerInstructions!, /implementation.reasoning/);
+  assert.equal(
+    lead.input.config?.["agents.default_subagent_reasoning_effort"],
+    undefined,
+  );
+  lead.finish({ outcome: "interrupted" });
+  await f.machine.drain();
+  await f.linear.updateIssue(task.id, {
+    state: "Todo",
+    addLabels: ["Implementation reasoning/medium"],
+  });
+  await f.machine.tick(3000);
+  await until(() => f.codex.runs.length === 2);
+  assert.equal(f.codex.runs[1].input.threadId, "thread-1");
+  assert.equal(
+    f.codex.runs[1].input.config?.["agents.default_subagent_reasoning_effort"],
+    "medium",
+  );
+});
+
 test("execution invokes the original skill with headless repository and worktree context", async (t) => {
   const f = await fixture(t, [issue(1)]);
   f.config.codex.workflow = join(
@@ -1711,7 +1741,7 @@ test("a pending merge planner is not duplicated on later polls when spare review
   assert.equal(f.codex.runs[0].input.signal?.aborted, false);
 });
 
-test("independent PR review promotes Direct delivery to the configured ready state without reviewing its own transition again", async (t) => {
+test("independent PR review promotes a delivery with a legacy label to the configured ready state without reviewing its own transition again", async (t) => {
   const task = issue(1, {
     state: "In Review",
     labels: ["Symphony mode/Direct"],
@@ -2153,7 +2183,7 @@ test("Antigravity authentication pauses only the affected project and Resume ret
   assert.equal(f.linear.issues.get(task.id)?.state, "Ready to merge");
 });
 
-test("pre-provider Lead threads stay on Codex until new-session, then delegate from the existing worktree", async (t) => {
+test("pre-provider Lead threads stay on Codex until new-session, then switch providers from the existing worktree", async (t) => {
   const task = issue(1, {
     labels: [
       "Implementation model/gemini-4-carbon-medium",
@@ -2186,8 +2216,8 @@ test("pre-provider Lead threads stay on Codex until new-session, then delegate f
   assert.equal(input.cwd, workspace.path);
   assert.equal(input.threadId, undefined);
   assert.equal(input.config, undefined);
-  assert.equal(input.direct, false);
-  assert.match(input.developerInstructions!, /gemini-4-carbon-medium/);
+  assert.equal(input.implementation?.model, "gemini-4-carbon-medium");
+  assert.match(input.prompt, /SYMPHONY_REQUEST_REVIEW/);
   assert.equal(f.github.prepares.length, 1);
   assert.equal(f.store.jobs()[0].route?.provider, "antigravity");
 });
@@ -2575,6 +2605,36 @@ for (const scenario of [
     if (!blocked) assert.equal(f.store.jobs()[0].reviewedHead, undefined);
   });
 }
+
+test("Antigravity accepts a solo handoff despite a legacy label and conflicting worker settings", async (t) => {
+  const task = issue(1, {
+    labels: [
+      "Direct",
+      "Implementation reasoning/low",
+      "Implementation reasoning/high",
+    ],
+    prUrls: [pr(1).url],
+  });
+  const f = await fixture(t, [task]);
+  f.config.repositories[0].agents = { lead: neon };
+  f.github.prs.set(1, pr(1));
+  await f.machine.tick(1000);
+  await until(() => f.agy.runs.length === 1);
+  const lead = f.agy.runs[0];
+  assert.equal(lead.input.implementation, undefined);
+  assert.match(
+    lead.input.developerInstructions!,
+    /Conflicting Implementation reasoning/,
+  );
+  assert.match(lead.input.prompt, /SYMPHONY_REQUEST_REVIEW/);
+  await f.linear.updateIssue(task.id, { state: "In Progress" });
+  lead.finish({
+    outcome: "completed",
+    text: "Verified PR.\nSYMPHONY_REQUEST_REVIEW",
+  });
+  await f.machine.drain();
+  assert.equal(f.linear.issues.get(task.id)?.state, "In Review");
+});
 
 test("a failed delegated Lead cannot hand off by writing In Review before the CLI exits", async (t) => {
   const task = issue(1, { prUrls: [pr(1).url] });
