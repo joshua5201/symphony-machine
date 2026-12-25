@@ -15,6 +15,8 @@ const supportedEvents = new Set([
 const refFilters = ["branches", "branches-ignore", "tags", "tags-ignore"];
 const literalRef = /^[A-Za-z0-9_./-]+$/;
 const pathPattern = /^(?:[A-Za-z0-9_.-]+|\*\*)(?:\/(?:[A-Za-z0-9_.-]+|\*\*))*$/;
+const actionReference =
+  /^[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*\/(?!\.{1,2}@)[A-Za-z0-9_.-]+@(?:v[0-9]+(?:\.[0-9]+){0,2}|[0-9a-fA-F]{40})$/;
 
 function mapping(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -28,7 +30,13 @@ function validStep(step: unknown): boolean {
   if (!mapping(step)) return false;
   const hasRun = Object.hasOwn(step, "run");
   const hasUses = Object.hasOwn(step, "uses");
-  return hasRun !== hasUses && nonemptyString(hasRun ? step.run : step.uses);
+  if (hasRun === hasUses) return false;
+  if (hasRun) return nonemptyString(step.run);
+  return (
+    typeof step.uses === "string" &&
+    step.uses.trim() === step.uses &&
+    actionReference.test(step.uses)
+  );
 }
 
 function runnerLabels(value: unknown): boolean {
@@ -39,13 +47,7 @@ function runnerLabels(value: unknown): boolean {
 }
 
 function validJob(job: unknown): boolean {
-  if (!mapping(job)) return false;
-  if (Object.hasOwn(job, "uses"))
-    return (
-      nonemptyString(job.uses) &&
-      !Object.hasOwn(job, "runs-on") &&
-      !Object.hasOwn(job, "steps")
-    );
+  if (!mapping(job) || Object.hasOwn(job, "uses")) return false;
   const runner = job["runs-on"];
   const validRunner =
     runnerLabels(runner) ||

@@ -722,8 +722,16 @@ test("zero target runs can be explained by the exact documentation merge and com
   });
   const github = new GitHub({ ...f.config, path: f.seed }, f.runner);
   const workflows = join(f.seed, ".github/workflows");
-  const jobs =
-    "\njobs:\n  ci:\n    runs-on: ubuntu-latest\n    steps: [{run: echo ok}]\n";
+  const jobs = `
+jobs:
+  ci:
+    runs-on: ubuntu-latest
+    steps:
+      - {uses: actions/checkout@v4}
+      - {uses: actions/setup-node@v4.2.0}
+      - {uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683}
+      - {run: echo ok}
+`;
   const backend = join(workflows, "backend.yml");
   await mkdir(workflows, { recursive: true });
   await writeFile(
@@ -818,11 +826,15 @@ ${jobs}`,
     `on: {Push: {paths: ['src/**']}}\n${jobs}`,
     `on: {push: {paths: ['src/**']}, push: {paths: ['docs/**']}}\n${jobs}`,
     `on: {push: {paths: ['src/**']}}\njobs: { ci: { invalid: true } }`,
+    `on: {push: {paths: ['src/**']}}\njobs: { ci: { uses: owner/repo/.github/workflows/ci.yml@v1 } }`,
     ...[
       "{name: Missing command}",
       "{run: echo ok, uses: actions/checkout@v4}",
       "{run: false}",
       "echo ok",
+      "{uses: '$/.github/actions/local@v1'}",
+      "{uses: './.github/actions/local'}",
+      "{uses: actions/checkout@main}",
     ].map(
       (step) =>
         `on: {push: {paths: ['src/**']}}\n${jobs.replace("{run: echo ok}", step)}`,
