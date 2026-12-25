@@ -693,30 +693,29 @@ test("target health with no runs or path evidence requires an explicit GitHub sk
 
 test("zero target runs can be explained by the exact documentation merge and committed workflows", async (t) => {
   let sha: string;
+  let before: string;
   let runs: unknown[] = [];
-  let associated = true;
-  let pullOverrides: Record<string, unknown> = {};
+  let activityOverrides: Record<string, unknown> | null = {};
   let queryFailed = false;
   const f = await fixture(t, (args) => {
     if (args[0] === "run") return okay(JSON.stringify(runs));
-    const pr = {
-      number: 7,
-      merged: true,
-      merged_at: "2026-11-07T00:00:00Z",
-      merge_commit_sha: sha,
-      base: { ref: "master", repo: { full_name: "test/repo" } },
-      head: { sha: "a".repeat(40) },
-      commits: 1,
+    const merge = {
+      activity_type: "pr_merge",
+      ref: "refs/heads/master",
+      before,
+      after: sha,
     };
     switch (args[1]) {
       case `repos/test/repo/commits/${sha}`:
         return okay("Update guides");
-      case `repos/test/repo/commits/${sha}/pulls?per_page=100`:
+      case "repos/test/repo/activity?ref=refs%2Fheads%2Fmaster&per_page=1&direction=desc":
         return queryFailed
           ? { code: 1, stdout: "", stderr: "API unavailable" }
-          : okay(JSON.stringify(associated ? [[pr]] : [[]]));
-      case "repos/test/repo/pulls/7":
-        return okay(JSON.stringify({ ...pr, ...pullOverrides }));
+          : okay(
+              JSON.stringify(
+                activityOverrides ? [{ ...merge, ...activityOverrides }] : [],
+              ),
+            );
       default:
         throw new Error(`Unexpected gh call: ${args.join(" ")}`);
     }
@@ -749,10 +748,14 @@ ${jobs}`,
     `on: [pull_request, workflow_dispatch]\n${jobs}`,
   );
   const commit = async () => {
+    before = await git(f.seed, "rev-parse", "HEAD");
     await git(f.seed, "add", "--all");
     await git(f.seed, "commit", "-m", "Update fixture");
     return git(f.seed, "rev-parse", "HEAD");
   };
+  const beforeBatch = await commit();
+  await mkdir(join(f.seed, "src"));
+  await writeFile(join(f.seed, "src/app.ts"), "export const app = true;\n");
   await commit();
   await mkdir(join(f.seed, "docs"));
   await writeFile(join(f.seed, "docs/guide.md"), "Documentation\n");
@@ -765,18 +768,19 @@ ${jobs}`,
   assert.deepEqual(await health(), { sha, status: "success" });
 
   for (const overrides of [
-    { merge_commit_sha: "b".repeat(40) },
-    { head: { sha } },
-    { commits: 2 },
-    { base: { ref: "other", repo: { full_name: "test/repo" } } },
+    { before: beforeBatch }, // The full update also contains src/app.ts.
+    { before: null },
+    { after: "b".repeat(40) },
+    { ref: "refs/heads/other" },
+    { activity_type: "push" },
+    { activity_type: "force_push" },
+    { activity_type: "merge_queue_merge" },
+    null,
   ]) {
-    pullOverrides = overrides;
+    activityOverrides = overrides;
     assert.deepEqual(await health(), missing());
   }
-  pullOverrides = {};
-  associated = false;
-  assert.deepEqual(await health(), missing());
-  associated = true;
+  activityOverrides = {};
   queryFailed = true;
   await assert.rejects(health, /API unavailable/);
   queryFailed = false;
@@ -814,6 +818,15 @@ ${jobs}`,
     `on: {Push: {paths: ['src/**']}}\n${jobs}`,
     `on: {push: {paths: ['src/**']}, push: {paths: ['docs/**']}}\n${jobs}`,
     `on: {push: {paths: ['src/**']}}\njobs: { ci: { invalid: true } }`,
+    ...[
+      "{name: Missing command}",
+      "{run: echo ok, uses: actions/checkout@v4}",
+      "{run: false}",
+      "echo ok",
+    ].map(
+      (step) =>
+        `on: {push: {paths: ['src/**']}}\n${jobs.replace("{run: echo ok}", step)}`,
+    ),
     "on: [missing, closing, bracket",
   ]) {
     await writeFile(backend, source);

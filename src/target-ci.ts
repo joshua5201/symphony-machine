@@ -20,6 +20,50 @@ function mapping(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
+function nonemptyString(value: unknown): value is string {
+  return typeof value === "string" && value.trim().length > 0;
+}
+
+function validStep(step: unknown): boolean {
+  if (!mapping(step)) return false;
+  const hasRun = Object.hasOwn(step, "run");
+  const hasUses = Object.hasOwn(step, "uses");
+  return hasRun !== hasUses && nonemptyString(hasRun ? step.run : step.uses);
+}
+
+function runnerLabels(value: unknown): boolean {
+  return (
+    nonemptyString(value) ||
+    (Array.isArray(value) && value.length > 0 && value.every(nonemptyString))
+  );
+}
+
+function validJob(job: unknown): boolean {
+  if (!mapping(job)) return false;
+  if (Object.hasOwn(job, "uses"))
+    return (
+      nonemptyString(job.uses) &&
+      !Object.hasOwn(job, "runs-on") &&
+      !Object.hasOwn(job, "steps")
+    );
+  const runner = job["runs-on"];
+  const validRunner =
+    runnerLabels(runner) ||
+    (mapping(runner) &&
+      Object.keys(runner).length > 0 &&
+      Object.entries(runner).every(
+        ([key, value]) =>
+          (key === "group" && nonemptyString(value)) ||
+          (key === "labels" && runnerLabels(value)),
+      ));
+  return (
+    validRunner &&
+    Array.isArray(job.steps) &&
+    job.steps.length > 0 &&
+    job.steps.every(validStep)
+  );
+}
+
 function patterns(value: unknown, grammar: RegExp): value is string[] {
   return (
     Array.isArray(value) &&
@@ -76,15 +120,7 @@ export function workflowExcludesDocsPush(
   )
     return false;
   const jobs = Object.values(workflow.jobs);
-  if (
-    !jobs.length ||
-    jobs.some((job) => {
-      if (!mapping(job)) return true;
-      if (typeof job.uses === "string" && job.uses) return false;
-      return !job["runs-on"] || !Array.isArray(job.steps) || !job.steps.length;
-    })
-  )
-    return false;
+  if (!jobs.length || !jobs.every(validJob)) return false;
 
   const on = workflow.on;
   const events = mapping(on) ? Object.keys(on) : Array.isArray(on) ? on : [on];

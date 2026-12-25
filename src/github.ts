@@ -204,14 +204,11 @@ interface WorkflowDefinition {
   state: string;
 }
 
-interface MergeEvidence {
-  number?: number;
-  merged?: boolean;
-  merged_at?: string | null;
-  merge_commit_sha?: string | null;
-  commits?: number;
-  base?: { ref?: string; repo?: { full_name?: string } };
-  head?: { sha?: string };
+interface RefActivity {
+  activity_type: string;
+  ref: string;
+  before: string;
+  after: string;
 }
 
 interface Ownership {
@@ -722,45 +719,22 @@ export class GitHub {
       files.push(changed[i + 1]);
     }
 
-    // A last commit's diff is insufficient for a direct or multi-commit push.
-    // A GitHub-merged single-commit PR with a distinct merge SHA establishes this range.
-    const pages: unknown = JSON.parse(
-      await this.ghApi(`commits/${sha}/pulls?per_page=100`, [
-        "--paginate",
-        "--slurp",
-      ]),
+    // GitHub filters the entire branch update. Only the latest activity can
+    // establish its range when a target SHA might have been pushed again later.
+    const ref = `refs/heads/${this.repo.branch}`;
+    const activity: unknown = JSON.parse(
+      await this.ghApi(
+        `activity?ref=${encodeURIComponent(ref)}&per_page=1&direction=desc`,
+        [],
+      ),
     );
-    if (!Array.isArray(pages) || !pages.every(Array.isArray)) return false;
-    const matchesTarget = (pr: MergeEvidence | null) =>
-      typeof pr?.merged_at === "string" &&
-      Number.isFinite(Date.parse(pr.merged_at)) &&
-      pr.merge_commit_sha === sha &&
-      pr.base?.ref === this.repo.branch &&
-      typeof pr.base.repo?.full_name === "string" &&
-      pr.base.repo.full_name.toLowerCase() === this.repo.github.toLowerCase();
-    const merged = (pages.flat() as (MergeEvidence | null)[]).filter(
-      matchesTarget,
-    );
-    const number = merged[0]?.number;
+    if (!Array.isArray(activity) || activity.length !== 1) return false;
+    const [latest] = activity as (RefActivity | null)[];
     if (
-      merged.length !== 1 ||
-      !number ||
-      !Number.isSafeInteger(number) ||
-      number < 1
-    )
-      return false;
-    const pr = JSON.parse(
-      await this.ghApi(`pulls/${number}`, []),
-    ) as MergeEvidence | null;
-    if (
-      !pr ||
-      !matchesTarget(pr) ||
-      pr.number !== number ||
-      pr.merged !== true ||
-      pr.commits !== 1 ||
-      !pr.head?.sha ||
-      !objectIdPattern.test(pr.head.sha) ||
-      pr.head.sha === sha
+      latest?.activity_type !== "pr_merge" ||
+      latest.ref !== ref ||
+      latest.before !== parent ||
+      latest.after !== sha
     )
       return false;
 

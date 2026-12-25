@@ -756,25 +756,23 @@ jobs: {ci: {runs-on: ubuntu-latest, steps: [{run: echo ok}]}}
   );
   await git("add", ".github");
   await git("commit", "--quiet", "-m", "Set up CI");
+  const before = await git("rev-parse", "HEAD");
   mkdirSync(join(path, "docs"));
   writeFileSync(join(path, "docs/guide.md"), "Documentation\n");
   await git("add", "docs");
   await git("commit", "--quiet", "-m", "Update guide");
   const sha = await git("rev-parse", "HEAD");
-  const merge = {
-    number: 1,
-    merged: true,
-    merged_at: prTime,
-    merge_commit_sha: sha,
-    base: { ref: f.repo.branch, repo: { full_name: f.repo.github } },
-    head: { sha: "d".repeat(40) },
-    commits: 1,
-  };
   const responses: Record<string, string> = {
     [`repos/${f.repo.github}/commits/${sha}`]: "Update guide",
-    [`repos/${f.repo.github}/commits/${sha}/pulls?per_page=100`]:
-      JSON.stringify([[merge]]),
-    [`repos/${f.repo.github}/pulls/1`]: JSON.stringify(merge),
+    [`repos/${f.repo.github}/activity?ref=refs%2Fheads%2Fmaster&per_page=1&direction=desc`]:
+      JSON.stringify([
+        {
+          activity_type: "pr_merge",
+          ref: "refs/heads/master",
+          before,
+          after: sha,
+        },
+      ]),
   };
   let runReads = 0;
   const docsCi = new GitHub(gitConfig(f.repo), async (file, args, cwd) => {
