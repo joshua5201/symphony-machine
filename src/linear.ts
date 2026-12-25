@@ -18,6 +18,9 @@ import type {
   OAuthTokens,
 } from "@modelcontextprotocol/sdk/shared/auth.js";
 import type { CallToolResult, Tool } from "@modelcontextprotocol/sdk/types.js";
+import { LinearScope, type LinearCall } from "./linear-scope.js";
+import { LinearReads } from "./linear-reads.js";
+import { LinearWrites } from "./linear-writes.js";
 import { SharedAuthError } from "./recovery.js";
 
 export interface LinearIssue {
@@ -38,8 +41,8 @@ export interface LinearIssue {
 }
 
 type ObjectValue = Record<string, unknown>;
-type IssueFilter = { team: string; project?: string; state?: string };
-type CreateIssue = IssueFilter & {
+export type IssueFilter = { team: string; project?: string; state?: string };
+export type CreateIssue = IssueFilter & {
   title: string;
   description: string;
   state: string;
@@ -179,6 +182,11 @@ export class LinearClient {
   private readonly auth: FileOAuthProvider;
   private client?: Client;
   private transport?: StreamableHTTPClientTransport;
+  private modern?: {
+    reads: LinearReads;
+    writes: LinearWrites;
+    scope: LinearScope;
+  };
   private tools = new Map<string, Tool>();
   private cancelLogin?: () => void;
 
@@ -328,6 +336,32 @@ export class LinearClient {
         throw new Error("Linear MCP tools/list repeated a pagination cursor.");
       if (cursor) seen.add(cursor);
     } while (cursor);
+    const modern = [
+      "ListTeams",
+      "ListProjects",
+      "ListIssues",
+      "RetrieveEntities",
+      "ListIssueLabels",
+      "CreateIssue",
+      "UpdateIssue",
+      "PostComment",
+    ];
+    if (modern.every((name) => this.tools.has(name))) {
+      const call: LinearCall = (name, args) =>
+        this.call(this.tool([name]), args);
+      const scope = new LinearScope(call);
+      this.modern = {
+        reads: new LinearReads(call, scope),
+        writes: new LinearWrites(call, scope),
+        scope,
+      };
+      return;
+    }
+    if (this.tools.has("ListIssues") && !this.tools.has("list_issues"))
+      throw new Error(
+        "Incomplete Linear MCP tool set. Missing: " +
+          modern.filter((name) => !this.tools.has(name)).join(", "),
+      );
     for (const names of [
       ["list_issues"],
       ["get_issue"],
@@ -345,6 +379,7 @@ export class LinearClient {
   private async closeConnection(): Promise<void> {
     const client = this.client;
     this.client = undefined;
+    this.modern = undefined;
     this.transport = undefined;
     this.tools.clear();
     await client?.close();
@@ -403,7 +438,13 @@ export class LinearClient {
     }
   }
 
+  async projectId({ team, project }: IssueFilter): Promise<string | undefined> {
+    if (!this.modern) return project;
+    return (await this.modern.scope.resolve({ team, project })).projectId;
+  }
+
   async listIssues(input: IssueFilter): Promise<LinearIssue[]> {
+    if (this.modern) return this.modern.reads.listIssues(input);
     const tool = this.tool(["list_issues"]);
     const properties = tool.inputSchema.properties ?? {};
     const cursorKey =
@@ -461,6 +502,7 @@ export class LinearClient {
     id: string,
     onComment?: (body: string) => void,
   ): Promise<LinearIssue> {
+    if (this.modern) return this.modern.reads.getIssue(id, onComment);
     const tool = this.tool(["get_issue"]);
     const raw = await this.call(tool, {
       id,
@@ -551,6 +593,7 @@ export class LinearClient {
       removeLabels?: string[];
     },
   ): Promise<void> {
+    if (this.modern) return this.modern.writes.updateIssue(id, patch);
     await this.call(this.tool(["save_issue", "update_issue"]), {
       id,
       ...patch,
@@ -558,6 +601,7 @@ export class LinearClient {
   }
 
   async comment(id: string, body: string): Promise<void> {
+    if (this.modern) return this.modern.writes.comment(id, body);
     await this.call(this.tool(["save_comment", "create_comment"]), {
       issueId: id,
       body,
@@ -565,6 +609,8 @@ export class LinearClient {
   }
 
   async createIssue(input: CreateIssue): Promise<LinearIssue> {
+    if (this.modern)
+      return this.getIssue(await this.modern.writes.createIssue(input));
     const raw = asObject(
       await this.call(this.tool(["save_issue", "create_issue"]), input),
       "saved issue",
@@ -605,7 +651,7 @@ function issueIdentity(issue: ObjectValue): { id: string; identifier: string } {
     identifier: requiredString(issue, "identifier"),
   };
 }
-async function normalizeIssue(
+export async function normalizeIssue(
   value: unknown,
   loadBlocker: (id: string) => Promise<unknown>,
 ): Promise<LinearIssue> {

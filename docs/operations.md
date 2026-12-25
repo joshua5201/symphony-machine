@@ -129,6 +129,8 @@ Expand a ticket's session section to copy the provider-specific resume command. 
 
 ## Troubleshooting and recovery
 
+The controller discovers the official Linear MCP tools on connection. It supports the hosted `ListIssues` and `RetrieveEntities` interface and the earlier `list_issues` and `get_issue` interface. For the hosted interface, use a team key or UUID and the project's UUID or full slug from its Linear URL. The controller resolves the project within the configured team. If a name matches multiple projects, use the UUID. Missing tools or ambiguous configuration prevent startup. Keep the existing OAuth store when the tool names change.
+
 Run `npm start -- doctor --config symphony.yaml` after setup or connection changes. It checks Git/gh availability, repository paths, configured GitHub workflows, Codex ChatGPT login and Linear MCP availability, and controller Linear reads. It does not execute an agent task or prove GitHub write privileges; Git and gh must already have access to the configured remote.
 
 | Symptom                            | What to check                                                                                                                                                     |

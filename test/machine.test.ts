@@ -101,6 +101,9 @@ class FakeLinear {
       .filter((value) => !filter.state || value.state === filter.state)
       .map((value) => structuredClone(value));
   }
+  async projectId({ project }: { project?: string }) {
+    return project;
+  }
   async getIssue(id: string): Promise<LinearIssue> {
     const value = this.issues.get(id);
     assert.ok(value, `Unknown issue ${id}`);
@@ -838,6 +841,10 @@ test("a dependency on another project in the same repository uses that project's
   const [android, ios] = f.config.repositories;
   ios.github = android.github;
   ios.states.done = "Delivered";
+  f.linear.issues.get(dependency.id)!.projectId = "project-uuid";
+  t.mock.method(f.linear, "projectId", ({ project }: { project?: string }) =>
+    Promise.resolve(project === "iOS" ? "project-uuid" : project),
+  );
   f.githubFor("ios").prs.set(1, pr(1, { state: "MERGED" }));
   assert.equal(await f.machine.dependenciesReady(dependent, android), true);
 });

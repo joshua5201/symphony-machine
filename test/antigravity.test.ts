@@ -141,7 +141,14 @@ test("pins the configured agy model, effort, workspace, conversation and invocat
   assert.ok(schema.required.includes("decision"));
   const permissions: string[] = JSON.parse(after("--settings")).permissions
     .allow;
-  for (const tool of ["get_issue", "save_comment", "save_issue"])
+  for (const tool of [
+    "get_issue",
+    "save_comment",
+    "save_issue",
+    "RetrieveEntities",
+    "PostComment",
+    "UpdateIssue",
+  ])
     assert.ok(permissions.includes(`mcp(official-linear/${tool})`));
   assert.ok(!permissions.some((permission) => permission.includes("*")));
   const prompt = args.find((arg) => arg.startsWith("--print="));
@@ -336,6 +343,7 @@ test("gives the reviewer read-only Linear access and a GitHub COMMENT review com
     args[args.indexOf("--settings") + 1],
   ).permissions;
   assert.ok(allow.includes("mcp(official-linear/get_issue)"));
+  assert.ok(allow.includes("mcp(official-linear/RetrieveEntities)"));
   assert.ok(allow.includes("command(gh pr review)"));
   assert.ok(!allow.includes("command(gh pr)"));
   const prompt = args.find((arg) => arg.startsWith("--print="))!;
@@ -345,6 +353,10 @@ test("gives the reviewer read-only Linear access and a GitHub COMMENT review com
     "save_issue",
     "save_comment",
     "delete_comment",
+    "PostComment",
+    "EditComment",
+    "CreateIssue",
+    "UpdateIssue",
     "update_issue",
   ]) {
     assert.ok(!allow.includes(`mcp(official-linear/${tool})`));

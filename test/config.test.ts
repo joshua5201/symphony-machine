@@ -294,6 +294,16 @@ test("Lead and Implementation labels override only selected fields on the origin
     reasoning: "high",
     implementation: { model: "gemini-4-hydrogen-medium", reasoning: "medium" },
   });
+  assert.deepEqual(
+    stageRoute(
+      config,
+      updated,
+      "lead",
+      labels.map((label) => label.replace("/", " › ")),
+      pinned,
+    ),
+    stageRoute(config, updated, "lead", labels, pinned),
+  );
   const badImplementationLabels = [
     "Implementation reasoning/high",
     "Implementation reasoning/ultra",
@@ -304,7 +314,7 @@ test("Lead and Implementation labels override only selected fields on the origin
   );
   assert.deepEqual(
     stageRoute(config, app, "lead", [
-      "Symphony mode/Direct",
+      "Symphony mode › Direct",
       ...badImplementationLabels,
     ]),
     pinned,

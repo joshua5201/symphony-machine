@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import retry from "retry";
 import type { Config, Repo } from "./config.js";
-import { gitConfig, stageRoute, legacyStageRoute } from "./config.js";
+import { isDirect, gitConfig, stageRoute, legacyStageRoute } from "./config.js";
 import {
   GitHub,
   prChecksReady,
@@ -313,8 +313,7 @@ export class Machine {
         });
     }
     if (stage === "lead" && route.implementation) {
-      const direct =
-        labels.includes("Symphony mode/Direct") || labels.includes("Direct");
+      const direct = isDirect(labels);
       const { model, reasoning } = route.implementation;
       input.direct = direct;
       if (!pending) {
@@ -667,12 +666,7 @@ export class Machine {
         identifier: issue?.identifier ?? previous?.identifier ?? id,
         title: issue?.title ?? previous?.identifier ?? id,
         url: issue?.url ?? "",
-        mode: issue
-          ? issue.labels.includes("Symphony mode/Direct") ||
-            issue.labels.includes("Direct")
-            ? "Direct"
-            : "Delegated"
-          : null,
+        mode: issue ? (isDirect(issue.labels) ? "Direct" : "Delegated") : null,
         role:
           agent?.role === "execution" || agent?.role === "review"
             ? agent.role
@@ -1347,10 +1341,20 @@ export class Machine {
         const matches = this.config.repositories.filter(
           (x) => x.github.toLowerCase() === match[1].toLowerCase(),
         );
+        // The new MCP returns project UUIDs even for slug-configured repositories.
+        const mapped =
+          matches.length > 1 && full.projectId
+            ? await Promise.all(
+                matches.map(async (x) => ({
+                  repo: x,
+                  id: await this.linear.projectId(x),
+                })),
+              )
+            : [];
         const target =
           matches.length === 1
             ? matches[0]
-            : (matches.find((x) => x.project === full.projectId) ??
+            : (mapped.find((x) => x.id === full.projectId)?.repo ??
               matches.find((x) => this.job(x.id, full.id, "execution")) ??
               (matches.every(
                 (x) =>
@@ -1874,12 +1878,7 @@ export class Machine {
           } else if (result.decision === "needs_human")
             this.sync({
               issueId: issue.id,
-              labels: [
-                ...new Set([
-                  ...latestIssue.labels,
-                  this.config.linear.needs_human_label,
-                ]),
-              ],
+              addLabels: [this.config.linear.needs_human_label],
               comment: result.summary,
             });
           else if (result.decision === "needs_changes") {
@@ -2180,9 +2179,7 @@ export class Machine {
     this.sync({
       issueId: issue.id,
       state: r.states.todo,
-      labels: issue.labels.filter(
-        (label) => label !== this.config.linear.needs_human_label,
-      ),
+      removeLabels: [this.config.linear.needs_human_label],
       comment,
     });
   }

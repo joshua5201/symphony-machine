@@ -51,6 +51,13 @@ const implementationComplete =
 const unverifiedImplementationError =
   "Antigravity did not verify completion by the configured Implementation worker";
 const linearReads = [
+  "ListIssues",
+  "RetrieveEntities",
+  "SearchEntities",
+  "DescribeEntityTypes",
+  "ListIssueLabels",
+  "ListProjects",
+  "ListTeams",
   "get_issue",
   "list_issues",
   "list_comments",
@@ -63,6 +70,31 @@ const linearReads = [
   "extract_images",
 ];
 const reviewDeniedLinearWrites = [
+  "CreateIssue",
+  "UpdateIssue",
+  "BulkUpdateIssue",
+  "PostComment",
+  "EditComment",
+  "DeleteComment",
+  "ResolveComment",
+  "CreateAttachmentFromUpload",
+  "CreateFile",
+  "PrepareFileUpload",
+  "CreateIssueLabel",
+  "UpdateIssueLabel",
+  "RetireIssueLabel",
+  "RestoreIssueLabel",
+  "DeleteAttachment",
+  "UpdateAttachment",
+  "CreateDocument",
+  "UpdateDocument",
+  "UpdatePullRequest",
+  "PostPullRequestComment",
+  "EditPullRequestComment",
+  "DeletePullRequestComment",
+  "SubmitPullRequestReview",
+  "MergePullRequest",
+  "EnablePullRequestAutoMerge",
   "create_attachment",
   "create_attachment_from_upload",
   "create_issue_label",
@@ -404,7 +436,15 @@ export class AntigravityRunner {
             ...linearPermissions(
               reviewing
                 ? linearReads
-                : [...linearReads, "save_comment", "save_issue"],
+                : [
+                    ...linearReads,
+                    "save_comment",
+                    "save_issue",
+                    "PostComment",
+                    "EditComment",
+                    "UpdateIssue",
+                    "CreateIssue",
+                  ],
             ),
             ...githubReads.map((operation) => `command(gh ${operation})`),
             ...(reviewing && !input.reviewPosted ? [githubReview] : []),

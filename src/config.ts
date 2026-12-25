@@ -271,10 +271,23 @@ export function gitConfig(r: Repo) {
     requiredWorkflows: r.required_workflows,
   };
 }
+export function isDirect(labels: string[]): boolean {
+  return labels.some((label) =>
+    ["Direct", "Symphony mode/Direct", "Symphony mode › Direct"].includes(
+      label,
+    ),
+  );
+}
 function labelValue(labels: string[], prefix: string) {
-  const found = labels.filter((label) => label.startsWith(`${prefix}/`));
+  const found = labels.flatMap((label) => {
+    for (const separator of ["/", " › "]) {
+      const start = prefix + separator;
+      if (label.startsWith(start)) return [label.slice(start.length)];
+    }
+    return [];
+  });
   if (found.length > 1) throw new Error(`Conflicting ${prefix} labels`);
-  return found[0]?.slice(prefix.length + 1);
+  return found[0];
 }
 
 function antigravityModelEffort(model: string): string | undefined {
@@ -371,8 +384,7 @@ function resolveStage(
     pinned?.implementation ?? impl,
     provider === "codex" ? c.codex.implementation : defaults,
   );
-  if (labels.includes("Symphony mode/Direct") || labels.includes("Direct"))
-    return { provider, ...selection, implementation };
+  if (isDirect(labels)) return { provider, ...selection, implementation };
   if (impl?.provider && impl.provider !== provider)
     throw new Error(
       `${path}.implementation.provider must match ${path}.lead.provider`,

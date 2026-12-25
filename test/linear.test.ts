@@ -587,3 +587,103 @@ test("fails clearly for missing official MCP tools and incomplete blocker data",
     /issue relations.*includeRelations/,
   );
 });
+
+const modernTools = () => [
+  tool("ListTeams", ["limit", "skip", "select"]),
+  tool("ListProjects", ["view", "limit", "skip", "select"]),
+  tool("ListIssues", [
+    "view",
+    "limit",
+    "skip",
+    "select",
+    "filter",
+    "orderBy",
+    "orderDirection",
+    "archiveMode",
+  ]),
+  tool("RetrieveEntities", ["entities", "selectByType"]),
+  tool("ListIssueLabels", []),
+  tool("CreateIssue", []),
+  tool("UpdateIssue", []),
+  tool("PostComment", []),
+];
+
+test("the hosted MCP resolves configured projects within one team across pages", async (t) => {
+  const teamId = "9baeadd9-27a7-43f9-a998-534084235e73";
+  const projectIds = [
+    "2467d811-dbec-4e8d-99e2-571455038347",
+    "bf95206a-a66c-426a-ba0e-3269161ec895",
+  ];
+  const remote = await fixture({
+    tools: modernTools(),
+    toolPages: true,
+    call({ name, arguments: args }) {
+      let structuredContent;
+      if (name === "ListTeams") {
+        structuredContent = {
+          totalCount: 1,
+          page: { offset: 0, count: 1, hasMore: false },
+          teams: [{ id: teamId, key: "ENG", name: "Engineering" }],
+        };
+      } else if (name === "ListProjects") {
+        assert.deepEqual(args.view, { type: "Team", teamId });
+        const index = args.skip;
+        structuredContent = {
+          totalCount: 2,
+          page: { offset: index, count: 1 },
+          projects: [
+            {
+              id: projectIds[index],
+              identifier: "P-ENG-" + index,
+              name: "App",
+              url: "https://linear.app/example/project/app-" + index,
+            },
+          ],
+        };
+      } else if (name === "ListIssues") {
+        assert.ok(JSON.stringify(args).includes(projectIds[1]));
+        assert.ok(JSON.stringify(args).includes(teamId));
+        structuredContent = {
+          issues: [],
+          page: { offset: 0, count: 0, hasMore: false },
+        };
+      } else throw new Error("Unexpected tool " + name);
+      return {
+        content: [{ type: "text", text: "Human-readable MCP summary" }],
+        structuredContent,
+      };
+    },
+  });
+  t.after(() => remote.close());
+  await remote.seedAuth();
+  const client = new LinearClient(remote);
+  t.after(() => client.close());
+  await client.connect();
+  assert.deepEqual(
+    await client.listIssues({ team: "ENG", project: "app-1", state: "Todo" }),
+    [],
+  );
+  assert.equal(
+    await client.projectId({ team: teamId, project: projectIds[0] }),
+    projectIds[0],
+  );
+  for (const project of ["App", "absent"]) {
+    await assert.rejects(
+      client.listIssues({ team: "ENG", project }),
+      /did not resolve uniquely/,
+    );
+  }
+  assert.equal(remote.calls.filter((c) => c.name === "ListIssues").length, 1);
+});
+
+test("incomplete hosted tools stop the controller before any issue call", async (t) => {
+  const remote = await fixture({
+    tools: modernTools().filter((t) => t.name !== "PostComment"),
+  });
+  t.after(() => remote.close());
+  await remote.seedAuth();
+  const client = new LinearClient(remote);
+  t.after(() => client.close());
+  await assert.rejects(client.connect(), /Missing: PostComment/);
+  assert.equal(remote.calls.length, 0);
+});
