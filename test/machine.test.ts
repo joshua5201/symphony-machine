@@ -559,6 +559,31 @@ async function until(predicate: () => boolean) {
   assert.fail("Coordinator did not reach the expected state");
 }
 
+test("maintenance excludes pending proposals from capacity and requires a filing to count a blocked scan", async (t) => {
+  const f = await fixture(t);
+  f.config.maintenance.enabled = true;
+  f.config.maintenance.max_open_tickets = 2;
+  f.config.repositories[0].states.backlog = "Proposals";
+  await f.machine.tick(1000);
+  await until(() => f.codex.runs.length === 1);
+  const { prompt } = f.codex.runs[0].input;
+  assert.match(prompt, /Exclude Proposals from the limit of 2/);
+  assert.match(
+    prompt,
+    /human decision in Proposals.*exact unresolved question/,
+  );
+  assert.match(
+    prompt,
+    /When full, file remaining justified proposals in Proposals/,
+  );
+  f.codex.runs[0].finish({
+    outcome: "completed",
+    result: { decision: "blocked", summary: "Could not file.", issueIds: [] },
+  });
+  await f.machine.drain();
+  assert.equal(f.store.jobs().at(-1)!.status, "failed");
+});
+
 test("maintenance rotates directions with independent successful commit checkpoints across restart", async (t) => {
   const f = await fixture(t);
   f.config.maintenance.enabled = true;
@@ -593,9 +618,18 @@ test("maintenance rotates directions with independent successful commit checkpoi
     }
     f.codex.runs[index].finish({
       outcome: "completed",
-      result: { decision: "done", summary: "No justified findings." },
+      result:
+        index === 0
+          ? {
+              decision: "blocked",
+              summary: "Filed a Backlog proposal. Waiting for a decision.",
+              issueIds: ["proposal-id"],
+            }
+          : { decision: "done", summary: "No justified findings." },
     });
     await f.machine.drain();
+    if (index === 0)
+      assert.deepEqual(f.store.jobs().at(-1)!.createdIssueIds, ["proposal-id"]);
     now += interval;
   }
   assert.deepEqual(

@@ -2760,14 +2760,19 @@ export class Machine {
         this.log("job_interrupted", { job: j.id, issue: j.identifier });
         return;
       }
-      if (result.outcome !== "completed" || result.result?.decision !== "done")
+      const created = result.result?.issueIds?.filter((id) => id.trim()) ?? [];
+      if (
+        result.outcome !== "completed" ||
+        !result.result ||
+        (result.result.decision !== "done" && created.length === 0)
+      )
         throw agentFailure(
           result,
           result.result?.summary ?? "Maintenance failed",
         );
       j.status = "done";
       j.summary = result.result.summary;
-      j.createdIssueIds = result.result.issueIds ?? [];
+      j.createdIssueIds = created;
       this.store.save(j);
     });
   }
