@@ -94,6 +94,26 @@ async function fixture(
   };
 }
 
+test("only a complete root tree at the reviewed commit establishes override absence", async (t) => {
+  const head = "b".repeat(40);
+  let response: unknown;
+  const { github } = await fixture(t, (args) => {
+    assert.deepEqual(args, ["api", "repos/test/repo/git/trees/" + head]);
+    return okay(JSON.stringify(response));
+  });
+  response = { truncated: false, tree: [{ path: "AGENTS.md" }] };
+  assert.equal(await github.hasWorkflowOverride(head), false);
+  response = { truncated: false, tree: [{ path: "WORKFLOW-OVERRIDE.md" }] };
+  assert.equal(await github.hasWorkflowOverride(head), true);
+  for (response of [
+    { message: "Not Found" },
+    { truncated: true, tree: [] },
+    { truncated: false, tree: [{}] },
+  ]) {
+    await assert.rejects(github.hasWorkflowOverride(head), /Incomplete/);
+  }
+});
+
 test("maintenance target commit follows the remote without changing the shared checkout", async (t) => {
   const f = await fixture(t);
   const localHead = await git(f.path, "rev-parse", "HEAD");

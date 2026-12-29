@@ -613,6 +613,38 @@ test("requires both process success and a current, validated terminal result", a
   }
 });
 
+test("a successful review result cannot mask a failed Linear read", async (t) => {
+  for (const output of [
+    'Could not fetch file "AGENTS.md": Not Found',
+    "HTTP 404",
+    "HTTP 503",
+  ]) {
+    const { input, runner } = await fixture(t, {
+      events: [
+        {
+          event: "step_update",
+          step_update: {
+            step_type: "tool",
+            state: "ERROR",
+            tool_name: "call_mcp_tool",
+            tool_info: {
+              parameters: {
+                ServerName: "official-linear",
+                ToolName: "GetPullRequestFile",
+              },
+              output,
+            },
+          },
+        },
+      ],
+    });
+    const response = await runner.run({ ...input, role: "review" });
+    assert.equal(response.outcome, "failed");
+    assert.equal(response.result, undefined);
+    if (output === "HTTP 503") assert.equal(response.failure, "transient");
+  }
+});
+
 test("blocks on denied actions even if agy reports success and returns a result", async (t) => {
   for (const options of [
     {

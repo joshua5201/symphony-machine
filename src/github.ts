@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { realpathSync } from "node:fs";
 import { appendFile, lstat, mkdir, readFile } from "node:fs/promises";
 import { basename, dirname, resolve } from "node:path";
+import { z } from "zod";
 import { SharedAuthError } from "./recovery.js";
 import { workflowExcludesDocsPush } from "./target-ci.js";
 
@@ -394,6 +395,25 @@ export class GitHub {
       `repos/${repository}/${endpoint}`,
       ...args,
     ]);
+  }
+
+  async hasWorkflowOverride(head: string): Promise<boolean> {
+    // A non-recursive tree lists only the root, even for large repositories.
+    const root = z
+      .object({
+        truncated: z.literal(false),
+        tree: z.array(z.object({ path: z.string().min(1) })),
+      })
+      .safeParse(
+        JSON.parse(
+          await this.ghApi(`git/trees/${encodeURIComponent(head)}`, []),
+        ),
+      );
+    if (!root.success)
+      throw new Error("Incomplete GitHub root tree for review");
+    return root.data.tree.some(
+      (entry) => entry.path === "WORKFLOW-OVERRIDE.md",
+    );
   }
 
   async targetCommit(): Promise<string> {

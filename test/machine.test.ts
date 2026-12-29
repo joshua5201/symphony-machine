@@ -168,6 +168,9 @@ class FakeCodex {
 }
 
 class FakeGitHub {
+  async hasWorkflowOverride(_head: string) {
+    return false;
+  }
   status = { head: "head-1", clean: true };
   async worktreeStatus() {
     return this.status;
@@ -2145,6 +2148,42 @@ const neon = {
   model: "gemini-4-neon-high",
   reasoning: "high",
 } as const;
+
+test("Antigravity reviews follow the pinned root tree and keep the actual verdict", async (t) => {
+  for (const present of [false, true]) {
+    for (const decision of ["ready_to_merge", "needs_changes"] as const) {
+      const task = issue(1, { state: "In Review", prUrls: [pr(1).url] });
+      const f = await fixture(t, [task]);
+      f.config.repositories[0].agents = { review: neon };
+      f.github.prs.set(1, pr(1));
+      t.mock.method(f.github, "hasWorkflowOverride", async (head: string) => {
+        assert.equal(head, pr(1).head);
+        return present;
+      });
+      await f.machine.tick(1000);
+      await until(() => f.agy.runs.length === 1);
+      const { input, finish } = f.agy.runs[0];
+      assert.match(
+        input.prompt,
+        present
+          ? /有 WORKFLOW-OVERRIDE.md。請讀取該版本/
+          : /沒有 WORKFLOW-OVERRIDE.md。不要嘗試讀取/,
+      );
+      const review = postedReview(input);
+      review.body = review.body.replace("ready_to_merge", decision);
+      f.github.reviews.push(review);
+      finish({
+        outcome: "completed",
+        result: { decision, summary: "reviewed", prNumber: 1 },
+      });
+      await f.machine.drain();
+      assert.equal(
+        f.linear.issues.get(task.id)?.state,
+        decision === "ready_to_merge" ? "Ready to merge" : "Todo",
+      );
+    }
+  }
+});
 
 test("project review uses Neon, preserves its session after reconfiguration and checks the current PR head", async (t) => {
   const task = issue(1, { state: "In Review", prUrls: [pr(1).url] });

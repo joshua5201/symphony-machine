@@ -306,6 +306,19 @@ export class Machine {
       route.provider === "antigravity" &&
       !input.reviewPosted
     ) {
+      // Reconnecting to a worker retrieves its existing command unchanged.
+      if (!pending) {
+        if (!job.head) throw new Error("Missing Antigravity review head");
+        const present = await this.github(r).hasWorkflowOverride(job.head);
+        input.prompt +=
+          "\n" +
+          renderPrompt(
+            present
+              ? "antigravity/override-present"
+              : "antigravity/override-absent",
+            { head: job.head },
+          );
+      }
       input.prompt +=
         "\n" +
         renderPrompt("antigravity/review-handoff", {
