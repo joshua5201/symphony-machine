@@ -168,8 +168,8 @@ class FakeCodex {
 }
 
 class FakeGitHub {
-  async hasWorkflowOverride(_head: string) {
-    return false;
+  async workflowOverride(_head: string): Promise<string | undefined> {
+    return undefined;
   }
   status = { head: "head-1", clean: true };
   async worktreeStatus() {
@@ -2149,40 +2149,59 @@ const neon = {
   reasoning: "high",
 } as const;
 
-test("Antigravity reviews follow the pinned root tree and keep the actual verdict", async (t) => {
-  for (const present of [false, true]) {
-    for (const decision of ["ready_to_merge", "needs_changes"] as const) {
-      const task = issue(1, { state: "In Review", prUrls: [pr(1).url] });
-      const f = await fixture(t, [task]);
-      f.config.repositories[0].agents = { review: neon };
-      f.github.prs.set(1, pr(1));
-      t.mock.method(f.github, "hasWorkflowOverride", async (head: string) => {
-        assert.equal(head, pr(1).head);
-        return present;
-      });
-      await f.machine.tick(1000);
-      await until(() => f.agy.runs.length === 1);
-      const { input, finish } = f.agy.runs[0];
-      assert.match(
-        input.prompt,
-        present
-          ? /有 WORKFLOW-OVERRIDE.md。請讀取該版本/
-          : /沒有 WORKFLOW-OVERRIDE.md。不要嘗試讀取/,
-      );
-      const review = postedReview(input);
-      review.body = review.body.replace("ready_to_merge", decision);
-      f.github.reviews.push(review);
-      finish({
-        outcome: "completed",
-        result: { decision, summary: "reviewed", prNumber: 1 },
-      });
-      await f.machine.drain();
-      assert.equal(
-        f.linear.issues.get(task.id)?.state,
-        decision === "ready_to_merge" ? "Ready to merge" : "Todo",
-      );
-    }
+test("Antigravity review applies the pinned smoke rule and preserves unrelated findings", async (t) => {
+  const rule = "verify — require smoke evidence";
+  for (const scenario of [
+    { override: undefined, defect: false, expected: "Ready to merge" },
+    { override: undefined, defect: true, expected: "Todo" },
+    { override: rule, defect: false, expected: "Todo" },
+  ]) {
+    const task = issue(1, { state: "In Review", prUrls: [pr(1).url] });
+    const f = await fixture(t, [task]);
+    f.config.repositories[0].agents = { review: neon };
+    f.github.prs.set(1, pr(1));
+    t.mock.method(f.github, "workflowOverride", async (head: string) => {
+      assert.equal(head, pr(1).head);
+      return scenario.override;
+    });
+    await f.machine.tick(1000);
+    await until(() => f.agy.runs.length === 1);
+    const { input, finish } = f.agy.runs[0];
+    // The fixture PR lacks smoke evidence. The simulated reviewer uses the
+    // delivered rule, never a local checkout or the fixture's expected state.
+    const missingSmoke = input.prompt.includes(rule);
+    if (!missingSmoke)
+      assert.match(input.prompt, /沒有 WORKFLOW-OVERRIDE.md。不要嘗試讀取/);
+    const decision =
+      scenario.defect || missingSmoke ? "needs_changes" : "ready_to_merge";
+    const review = postedReview(input);
+    review.body = review.body.replace("ready_to_merge", decision);
+    f.github.reviews.push(review);
+    finish({
+      outcome: "completed",
+      result: { decision, summary: "reviewed", prNumber: 1 },
+    });
+    await f.machine.drain();
+    assert.equal(f.linear.issues.get(task.id)?.state, scenario.expected);
   }
+});
+
+test("a temporary override lookup failure waits for one review retry without dispatching", async (t) => {
+  const task = issue(1, { state: "In Review", prUrls: [pr(1).url] });
+  const f = await fixture(t, [task]);
+  f.config.repositories[0].agents = { review: neon };
+  f.github.prs.set(1, pr(1));
+  const lookup = t.mock.method(f.github, "workflowOverride", async () => {
+    throw new Error("gh api failed: HTTP 503");
+  });
+  await f.machine.tick(Date.now());
+  await f.machine.drain();
+  assert.equal(f.linear.issues.get(task.id)?.state, "In Review");
+  await f.machine.tick(Date.now() + 1000);
+  await f.machine.drain();
+  assert.equal(lookup.mock.callCount(), 2);
+  assert.equal(f.agy.runs.length, 0);
+  assert.equal(f.linear.issues.get(task.id)?.state, "Blocked");
 });
 
 test("project review uses Neon, preserves its session after reconfiguration and checks the current PR head", async (t) => {

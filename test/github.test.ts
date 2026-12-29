@@ -96,21 +96,35 @@ async function fixture(
 
 test("only a complete root tree at the reviewed commit establishes override absence", async (t) => {
   const head = "b".repeat(40);
+  const blob = "d".repeat(40);
   let response: unknown;
   const { github } = await fixture(t, (args) => {
+    if (args[1] === "repos/test/repo/git/blobs/" + blob) {
+      assert.deepEqual(args.slice(2), [
+        "-H",
+        "Accept: application/vnd.github.raw+json",
+      ]);
+      return okay("verify — require smoke evidence");
+    }
     assert.deepEqual(args, ["api", "repos/test/repo/git/trees/" + head]);
     return okay(JSON.stringify(response));
   });
   response = { truncated: false, tree: [{ path: "AGENTS.md" }] };
-  assert.equal(await github.hasWorkflowOverride(head), false);
-  response = { truncated: false, tree: [{ path: "WORKFLOW-OVERRIDE.md" }] };
-  assert.equal(await github.hasWorkflowOverride(head), true);
+  assert.equal(await github.workflowOverride(head), undefined);
+  const file = { path: "WORKFLOW-OVERRIDE.md", sha: blob, mode: "100644" };
+  response = { truncated: false, tree: [file] };
+  assert.equal(
+    await github.workflowOverride(head),
+    "verify — require smoke evidence",
+  );
+  file.mode = "120000";
+  await assert.rejects(github.workflowOverride(head), /regular/);
   for (response of [
     { message: "Not Found" },
     { truncated: true, tree: [] },
     { truncated: false, tree: [{}] },
   ]) {
-    await assert.rejects(github.hasWorkflowOverride(head), /Incomplete/);
+    await assert.rejects(github.workflowOverride(head), /Incomplete/);
   }
 });
 

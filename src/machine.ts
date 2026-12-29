@@ -13,6 +13,7 @@ import {
 import {
   postedReviewDecisions,
   type AntigravityRunner,
+  transientFailure,
 } from "./antigravity.js";
 import { CodexRunner, type RunInput, type RunResult } from "./codex.js";
 import type { LinearClient, LinearIssue } from "./linear.js";
@@ -309,15 +310,28 @@ export class Machine {
       // Reconnecting to a worker retrieves its existing command unchanged.
       if (!pending) {
         if (!job.head) throw new Error("Missing Antigravity review head");
-        const present = await this.github(r).hasWorkflowOverride(job.head);
+        const head = job.head;
+        const override = await this.github(r)
+          .workflowOverride(head)
+          .catch((error) => {
+            if (
+              !(error instanceof SharedAuthError) &&
+              transientFailure.test(String(error))
+            )
+              throw new JobFailure(
+                "Temporary GitHub workflow override lookup failure",
+                "transient",
+              );
+            throw error;
+          });
         input.prompt +=
           "\n" +
-          renderPrompt(
-            present
-              ? "antigravity/override-present"
-              : "antigravity/override-absent",
-            { head: job.head },
-          );
+          (override === undefined
+            ? renderPrompt("antigravity/override-absent", { head })
+            : renderPrompt("antigravity/override-present", {
+                head,
+                contents: JSON.stringify(override),
+              }));
       }
       input.prompt +=
         "\n" +

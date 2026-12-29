@@ -397,12 +397,18 @@ export class GitHub {
     ]);
   }
 
-  async hasWorkflowOverride(head: string): Promise<boolean> {
+  async workflowOverride(head: string): Promise<string | undefined> {
     // A non-recursive tree lists only the root, even for large repositories.
     const root = z
       .object({
         truncated: z.literal(false),
-        tree: z.array(z.object({ path: z.string().min(1) })),
+        tree: z.array(
+          z.object({
+            path: z.string().min(1),
+            mode: z.string().optional(),
+            sha: z.string().optional(),
+          }),
+        ),
       })
       .safeParse(
         JSON.parse(
@@ -411,9 +417,20 @@ export class GitHub {
       );
     if (!root.success)
       throw new Error("Incomplete GitHub root tree for review");
-    return root.data.tree.some(
+    const file = root.data.tree.find(
       (entry) => entry.path === "WORKFLOW-OVERRIDE.md",
     );
+    if (!file) return undefined;
+    if (
+      !file.sha ||
+      !/^[0-9a-f]{40}$/.test(file.sha) ||
+      !["100644", "100755"].includes(file.mode ?? "")
+    )
+      throw new Error("Expected a regular workflow override file");
+    return this.ghApi(`git/blobs/${file.sha}`, [
+      "-H",
+      "Accept: application/vnd.github.raw+json",
+    ]);
   }
 
   async targetCommit(): Promise<string> {

@@ -1,1 +1,2 @@
-主控已確認 PR head {{head}} 的根目錄有 WORKFLOW-OVERRIDE.md。請讀取該版本的檔案並套用適用規則，不得以本機 checkout 代替。讀取失敗時回報錯誤。
+主控已讀取 PR head {{head}} 的 WORKFLOW-OVERRIDE.md。請套用下列 JSON 字串中的適用規則，遵守既有權限與審查限制，不得以本機 checkout 代替。
+{{contents}}

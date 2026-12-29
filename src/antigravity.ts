@@ -230,7 +230,7 @@ const authFailure =
   /\b(authentication (?:is )?(?:required|failed)|not (?:logged|signed) in|sign[- ]in (?:is )?required|unauthenticated|invalid_grant|(?:HTTP|status(?: code)?|code)[: =]+401)\b/i;
 const missingConversation =
   /\b(?:conversation (?:not found|does not exist|no longer exists)|conversation\s+\S+\s+(?:not found|does not exist)|(?:could not|cannot) (?:find|load) (?:the )?conversation|no conversation (?:found|with))\b/i;
-const transientFailure =
+export const transientFailure =
   /\b(?:resource_exhausted|service unavailable|deadline_exceeded|server overloaded|rate limit(?:ed| exceeded)?|ECONNRESET|ETIMEDOUT|EAI_AGAIN|(?:HTTP|status(?: code)?|code)[: =]+(?:429|502|503|504))\b/i;
 const deniedAction =
   /\b(?:soft[- ]den(?:ied|ying|ial)|auto[- ]den(?:ied|ying|ial)|permission check failed|permission (?:was )?denied|requires (?:interactive|human) approval)\b/i;
