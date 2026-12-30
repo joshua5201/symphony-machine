@@ -58,7 +58,12 @@ const server = String.raw`
         else setTimeout(() => done(threadId, turnId, config.status || 'completed', config.text ?? (config.invalid ? '{"decision":"oops"}' : value(threadId))), threadId === 'thread-1' ? 15 : 1);
       }
     } else if (message.id === 'elicit') {
-      for (const [id, turn] of turns) done(id, turn, config.failAfterCancel && id === 'thread-2' ? 'failed' : 'completed');
+      for (const [id, turn] of turns) {
+        if (config.failedItem && id === 'thread-2') {
+          event('item/completed', {threadId:id,turnId:turn,item:{id:'tool',type:'mcpToolCall',status:'failed'}});
+          done(id,turn,'completed','SYMPHONY_BLOCKED_MCP UpdateIssue');
+        } else done(id, turn, config.failAfterCancel && id === 'thread-2' ? 'failed' : 'completed');
+      }
     } else if (message.method === 'turn/interrupt') {
       result(message, {});
       setTimeout(() => event('turn/completed', { threadId: message.params.threadId, turn: { id: message.params.turnId, status: 'interrupted', items: [] } }), config.delayInterrupt || 0);
@@ -535,4 +540,19 @@ test("reports the Codex operation rejected for missing capability", async (t) =>
     assert.equal(response.outcome, "failed");
     assert.equal(response.capabilityFailure, rejectCapability);
   }
+});
+
+test("a failed MCP item can still deliver the technical handoff on a completed turn", async (t) => {
+  const { runner } = setup({ elicit: "scoped", failedItem: true });
+  t.after(() => runner.close());
+  const results = await Promise.all(
+    ["first", "second"].map((prompt) =>
+      runner.run({ cwd: "/tmp", prompt, outputFormat: "text" }),
+    ),
+  );
+  assert.ok(results.every((r) => r.outcome === "completed"));
+  assert.equal(
+    results.find((r) => r.threadId === "thread-2")?.text,
+    "SYMPHONY_BLOCKED_MCP UpdateIssue",
+  );
 });

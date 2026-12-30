@@ -12,6 +12,7 @@ import {
   type TargetHealth,
 } from "./github.js";
 import {
+  antigravityFailureDetail,
   linearOperation,
   postedReviewDecisions,
   type AntigravityRunner,
@@ -78,6 +79,7 @@ type Sync = {
   removeLabels?: string[];
   fromStates?: string[];
   comment?: string;
+  question?: string;
 };
 class JobFailure extends Error {
   // Only fixed coordinator messages may be copied to a ticket verbatim.
@@ -105,6 +107,8 @@ class NodeAuthError extends Error {
 
 // Never forward raw CLI errors, tool arguments or server-provided reasons to Linear.
 function failureDetail(response: RunResult): string | undefined {
+  const known = antigravityFailureDetail(response.error);
+  if (known && !response.linearFailure) return known;
   if (response.linearFailure) {
     const { tool, status } = response.linearFailure;
     const operation = linearOperation(tool);
@@ -1057,11 +1061,28 @@ export class Machine {
     let pending = this.store.get<Sync[]>("outbox") ?? [];
     while (pending.length) {
       const item = pending[0];
+      // A Lead can post the question before its state/label write fails.
+      // Recheck on comment-only retries too, in case the acknowledgement was lost.
+      let posted = false;
+      const question = item.question;
+      const current =
+        item.fromStates || question
+          ? await this.linear.getIssue(
+              item.issueId,
+              question
+                ? (body) => {
+                    if (
+                      body.trim() === question ||
+                      body.trim() === item.comment
+                    )
+                      posted = true;
+                  }
+                : undefined,
+            )
+          : undefined;
       if (
         !item.fromStates ||
-        item.fromStates.includes(
-          (await this.linear.getIssue(item.issueId)).state,
-        )
+        (current && item.fromStates.includes(current.state))
       ) {
         if (item.state || item.labels || item.addLabels || item.removeLabels)
           await this.linear.updateIssue(item.issueId, {
@@ -1076,12 +1097,18 @@ export class Machine {
             "outbox",
             (this.store.get<Sync[]>("outbox") ?? []).map((change) =>
               change.id === item.id
-                ? { id: item.id, issueId: item.issueId, comment: item.comment }
+                ? {
+                    id: item.id,
+                    issueId: item.issueId,
+                    comment: item.comment,
+                    question,
+                  }
                 : change,
             ),
           );
         }
-        if (item.comment) await this.linear.comment(item.issueId, item.comment);
+        if (item.comment && !posted)
+          await this.linear.comment(item.issueId, item.comment);
       }
       pending = (this.store.get<Sync[]>("outbox") ?? []).filter(
         (x) => x.id !== item.id,
@@ -1336,6 +1363,7 @@ export class Machine {
         addLabels: needsHuman
           ? [this.config.linear.needs_human_label]
           : undefined,
+        question,
         comment: `${phase} stopped. ${node} / ${provider}. ${reason}${pr}${reviewCheck} When resolved, move this issue to **${queue}** to continue.`,
       });
     });
@@ -1569,6 +1597,22 @@ export class Machine {
           }
           if (response.outcome !== "completed")
             throw agentFailure(response, `Agent ${response.outcome}`);
+          // A turn may complete normally after a required MCP operation failed.
+          // Only the Lead knows whether it recovered or is simply waiting on CI.
+          const toolBlock = response.text
+            ?.trim()
+            .split(/\r?\n/)
+            .at(-1)
+            ?.match(/^SYMPHONY_BLOCKED_MCP(?: (\S+))?$/);
+          if (toolBlock) {
+            const operation = linearOperation(toolBlock[1]);
+            const action = operation
+              ? `Linear MCP ${operation.action} (${operation.tool})`
+              : "MCP operation (unknown)";
+            throw JobFailure.handoff(
+              `Required ${action} failed and remains unresolved. Check tool access on this node before retrying`,
+            );
+          }
           const latest = await this.linear.getIssue(issue.id);
           const pr = await git.findPr(j.workspace.branch);
           if (pr && pr.branch === j.workspace.branch && pr.base === r.branch)

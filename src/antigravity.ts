@@ -47,6 +47,29 @@ const invalidModelError =
   "Antigravity rejected the configured model or reasoning effort";
 const unverifiedImplementationError =
   "Antigravity did not verify the swarm's assignments, worker settings, and completion evidence";
+// Match only fixed provider diagnostics. Never echo an arbitrary error.
+export function antigravityFailureDetail(error?: string) {
+  switch (error) {
+    case invalidModelError:
+    case "Antigravity requires a model slug in the model field":
+    case "Antigravity requires a supported reasoning effort":
+      return "Antigravity rejected the configured model or reasoning effort. Check the stage settings and supported models on this node.";
+    case autoUnavailableError:
+    case "Antigravity has an incompatible always-proceed permission policy":
+      return "Antigravity Auto mode is unavailable or incompatible. Verify Auto mode and the terminal sandbox on this node.";
+    case unverifiedImplementationError:
+      return "Antigravity could not verify delegated work. Check the assignment and completion evidence in the saved session.";
+    case "Could not start the configured Antigravity CLI":
+    case "Could not start the configured Antigravity CLI or verify Auto mode":
+    case "Could not start the configured Antigravity CLI or access its working directory":
+      return "Antigravity startup failed. Check the CLI, workspace and Auto mode on this node.";
+    case "Antigravity completed without a valid structured result":
+    case "Antigravity completed without a final message":
+    case "Antigravity did not return a result for the current conversation":
+      return "Antigravity did not supply a valid handoff. Check the final response in the saved session.";
+  }
+}
+
 const linearReads = [
   "ListIssues",
   "RetrieveEntities",

@@ -105,7 +105,11 @@ class FakeLinear {
   async projectId({ project }: { project?: string }) {
     return project;
   }
-  async getIssue(id: string): Promise<LinearIssue> {
+  async getIssue(
+    id: string,
+    onComment?: (body: string) => void,
+  ): Promise<LinearIssue> {
+    for (const c of this.comments) if (c.id === id) onComment?.(c.body);
     const value = this.issues.get(id);
     assert.ok(value, `Unknown issue ${id}`);
     return structuredClone(value);
@@ -3146,3 +3150,73 @@ for (const provider of ["codex", "antigravity"] as const) {
     },
   );
 }
+
+test("known model rejection directs the operator to stage settings", async (t) => {
+  const { f } = await retryReviewFixture(t);
+  f.agy.runs[0].finish({
+    outcome: "failed",
+    error: "Antigravity rejected the configured model or reasoning effort",
+  });
+  await f.machine.drain();
+  assert.match(
+    f.linear.comments[0].body,
+    /rejected the configured model or reasoning effort.*stage settings/,
+  );
+});
+
+for (const provider of ["codex", "antigravity"] as const) {
+  test(
+    provider + " repairs a partial escalation without reposting the question",
+    async (t) => {
+      const task = issue(1);
+      const f = await fixture(t, [task]);
+      if (provider === "antigravity")
+        f.config.repositories[0].agents = { lead: neon };
+      const agent = provider === "antigravity" ? f.agy : f.codex;
+      await f.machine.tick(1000);
+      await until(() => agent.runs.length === 1);
+      const question =
+        "Which budget applies? Deployment is blocked until the limit is confirmed.";
+      await f.linear.comment(task.id, question);
+      agent.runs[0].finish({
+        outcome: provider === "codex" ? "completed" : "blocked",
+        text: "SYMPHONY_BLOCKED_HUMAN " + question,
+      });
+      await f.machine.drain();
+      assert.deepEqual(f.linear.comments, [{ id: task.id, body: question }]);
+      assert.equal(f.linear.issues.get(task.id)?.state, "Blocked");
+      assert.deepEqual(f.linear.issues.get(task.id)?.labels, ["needs-human"]);
+    },
+  );
+}
+test("only an unresolved required MCP handoff blocks a completed Lead turn", async (t) => {
+  for (const unresolved of [true, false]) {
+    const task = issue(1);
+    const f = await fixture(t, [task]);
+    await f.machine.tick(1000);
+    await until(() => f.codex.runs.length === 1);
+    await f.linear.updateIssue(task.id, { state: "In Progress" });
+    const lead = f.codex.runs[0];
+    assert.match(lead.input.developerInstructions!, /SYMPHONY_BLOCKED_MCP/);
+    lead.finish({
+      outcome: "completed",
+      text: unresolved
+        ? "private notes\nSYMPHONY_BLOCKED_MCP UpdateIssue"
+        : "SYMPHONY_BLOCKED_MCP\nRecovered. Waiting for CI.",
+    });
+    await f.machine.drain();
+    assert.equal(f.store.jobs()[0].status, unresolved ? "blocked" : "waiting");
+    assert.equal(
+      f.linear.issues.get(task.id)?.state,
+      unresolved ? "Blocked" : "In Progress",
+    );
+    assert.deepEqual(f.linear.issues.get(task.id)?.labels, []);
+    if (unresolved) {
+      assert.match(
+        f.linear.comments[0].body,
+        /Required Linear MCP write .*UpdateIssue.*Todo/,
+      );
+      assert.doesNotMatch(f.linear.comments[0].body, /private notes/);
+    } else assert.equal(f.linear.comments.length, 0);
+  }
+});
