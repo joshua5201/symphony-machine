@@ -11,6 +11,7 @@ import {
 } from "../src/codex.js";
 import { type GitHub, type PrInfo, type PrReview } from "../src/github.js";
 import { type LinearClient, type LinearIssue } from "../src/linear.js";
+import { reviewDescription } from "../src/review-description.js";
 import { Machine } from "../src/machine.js";
 import {
   NodeUnavailableError,
@@ -1783,6 +1784,152 @@ test("a pending merge planner is not duplicated on later polls when spare review
   assert.equal(f.codex.runs.length, 1);
   assert.equal(f.store.jobs().filter((job) => job.role === "merge").length, 1);
   assert.equal(f.codex.runs[0].input.signal?.aborted, false);
+});
+
+function imageNode(signature: string, path = "photo") {
+  const src = `https://uploads.linear.app/team/issue/${path}?size=2&signature=${signature}#section`;
+  return `<linear-image quality="preview">${JSON.stringify({ type: "image", attrs: { src, alt: "Grid" } })}</linear-image>`;
+}
+
+test("only the Linear image source signature is volatile", () => {
+  const preview = imageNode("one")
+    .replace("size=2&", "")
+    .replace("#section", "");
+  assert.equal(
+    reviewDescription(preview),
+    reviewDescription(preview.replace("signature=one", "signature=two")),
+  );
+  for (const text of [
+    preview.replace("linear.app", "linear.app.example"),
+    preview.replace("https:", "http:"),
+    preview.replace("signature=one", "signature=one&signature=other"),
+    preview.replace('"image"', '"file"'),
+    preview.replace('"Grid"', '"signature=one"'),
+    "https://uploads.linear.app/team/issue/photo?signature=one",
+    preview.replace("attrs", "broken{"),
+  ]) {
+    assert.notEqual(
+      reviewDescription(text),
+      reviewDescription(text.replaceAll("signature=one", "signature=two")),
+    );
+  }
+});
+
+test("a signature refresh during review preserves the verdict and prevents a duplicate poll after restart", async (t) => {
+  for (const decision of ["ready_to_merge", "needs_changes"] as const) {
+    const task = issue(1, {
+      description: imageNode("first"),
+      state: "In Review",
+      prUrls: [pr(1).url],
+    });
+    const f = await fixture(t, [task]);
+    f.github.prs.set(1, pr(1));
+    await f.machine.tick(1000);
+    await until(() => f.codex.runs.length === 1);
+    const latest = f.linear.issues.get(task.id)!;
+    latest.description = imageNode("second");
+    f.codex.runs[0].finish({
+      outcome: "completed",
+      result: { decision, summary: "reviewed", prNumber: 1 },
+    });
+    await f.machine.drain();
+    assert.equal(
+      latest.state,
+      decision === "ready_to_merge" ? "Ready to merge" : "Todo",
+    );
+    assert.equal(latest.description, imageNode("second"));
+    if (decision === "needs_changes") continue;
+    const job = f.store.jobs()[0];
+    assert.ok(!job.fingerprint?.includes("signature=second"));
+    latest.state = "In Review";
+    latest.description = imageNode("third");
+    f.restart();
+    await f.machine.tick(3000);
+    assert.equal(f.codex.runs.length, 1);
+  }
+});
+
+test("a legacy signed retry reuses its posted review after rotation and restart", async (t) => {
+  const { f, task } = await retryReviewFixture(t);
+  const first = f.agy.runs[0];
+  f.github.reviews.push(postedReview(first.input));
+  first.finish(reviewPermissionDenied);
+  await f.machine.drain();
+  const job = f.store.jobs()[0];
+  const previous = JSON.parse(job.fingerprint!);
+  previous[2] = imageNode("old");
+  job.fingerprint = JSON.stringify(previous);
+  f.store.save(job);
+  f.restart();
+  f.linear.issues.get(task.id)!.description = imageNode("new");
+  await f.machine.tick(3000);
+  await until(() => f.agy.runs.length === 2);
+  const { input, finish } = f.agy.runs[1];
+  assert.equal(input.reviewPosted, true);
+  assert.ok(input.prompt.includes(job.reviewAttempt!));
+  finish({
+    outcome: "completed",
+    result: { decision: "ready_to_merge", summary: "posted", prNumber: 1 },
+  });
+  await f.machine.drain();
+  assert.equal(f.linear.issues.get(task.id)?.state, "Ready to merge");
+});
+
+test("real edits alongside signature rotation invalidate in-flight reviews", async (t) => {
+  const photo = imageNode("new"),
+    other = imageNode("new", "other");
+  for (const changed of [
+    "new requirement" + photo + other,
+    other + photo,
+    photo + imageNode("new", "replacement"),
+    photo.replace("Grid", "List") + other,
+    photo.replace("size=2", "size=3") + other,
+    photo.replace("linear.app", "linear.app.example") + other,
+  ]) {
+    const task = issue(1, {
+      state: "In Review",
+      prUrls: [pr(1).url],
+      description: imageNode("old") + imageNode("old", "other"),
+    });
+    const f = await fixture(t, [task]);
+    f.github.prs.set(1, pr(1));
+    await f.machine.tick(1000);
+    await until(() => f.codex.runs.length === 1);
+    f.linear.issues.get(task.id)!.description = changed;
+    f.codex.runs[0].finish({
+      outcome: "completed",
+      result: { decision: "ready_to_merge", summary: "stale", prNumber: 1 },
+    });
+    await f.machine.drain();
+    assert.equal(f.linear.issues.get(task.id)?.state, "In Review");
+    assert.equal(f.store.jobs()[0].reviewedHead, undefined);
+  }
+});
+
+test("image rotation never waives head, CI or Linear state checks", async (t) => {
+  for (const change of ["head", "CI", "state"]) {
+    const task = issue(1, {
+      state: "In Review",
+      prUrls: [pr(1).url],
+      description: imageNode("old"),
+    });
+    const f = await fixture(t, [task]);
+    f.github.prs.set(1, pr(1));
+    await f.machine.tick(1000);
+    await until(() => f.codex.runs.length === 1);
+    const latest = f.linear.issues.get(task.id)!;
+    latest.description = imageNode("new");
+    if (change === "head") f.github.prs.set(1, pr(1, { head: "new" }));
+    if (change === "CI") f.github.prs.set(1, pr(1, { checks: "failure" }));
+    if (change === "state") latest.state = "Blocked";
+    f.codex.runs[0].finish({
+      outcome: "completed",
+      result: { decision: "ready_to_merge", summary: "stale", prNumber: 1 },
+    });
+    await f.machine.drain();
+    assert.equal(latest.state, change === "state" ? "Blocked" : "In Review");
+    assert.equal(f.store.jobs()[0].reviewedHead, undefined);
+  }
 });
 
 test("independent PR review promotes a delivery with a legacy label to the configured ready state without reviewing its own transition again", async (t) => {

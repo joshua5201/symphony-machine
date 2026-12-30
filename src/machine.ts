@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import retry from "retry";
 import type { Config, Repo } from "./config.js";
+import { reviewDescription, reviewFingerprint } from "./review-description.js";
 import { gitConfig, stageRoute, legacyStageRoute } from "./config.js";
 import {
   GitHub,
@@ -1608,6 +1609,7 @@ export class Machine {
     for (const issue of issues) {
       const old = this.job(r.id, issue.id, "review");
       if (old && this.active.has(old.id)) continue;
+      if (old?.fingerprint) old.fingerprint = reviewFingerprint(old.fingerprint);
       const pending = old && this.hasNodeOperation(old, "run");
       if (
         !pending &&
@@ -1661,10 +1663,11 @@ export class Machine {
         const pr = await git.pr(number);
         if (pr.state !== "OPEN" || pr.base !== r.branch || pr.draft) continue;
         const context = await git.reviewContext(number);
+        const descriptionKey = reviewDescription(issue.description);
         const fingerprint = JSON.stringify([
           pr.head,
           issue.title,
-          issue.description,
+          descriptionKey,
           issue.labels.filter((label) => label !== newSessionLabel),
           context.fingerprint,
         ]);
@@ -1712,7 +1715,7 @@ export class Machine {
           j.prNumber === number &&
           j.head === pr.head &&
           previousTitle === issue.title &&
-          previousDescription === issue.description &&
+          previousDescription === descriptionKey &&
           !issue.labels.includes(newSessionLabel)
         ) {
           // An owner requeue renews the budget, not the publication identity.
@@ -1751,7 +1754,7 @@ export class Machine {
         current.draft ||
         !prChecksReady(current) ||
         current.head !== head ||
-        latestIssue.description !== description ||
+        reviewDescription(latestIssue.description) !== description ||
         latestIssue.title !== title ||
         latestIssue.state !== r.states.review ||
         this.skipIssue(latestIssue) ||
@@ -1893,7 +1896,7 @@ export class Machine {
           j.fingerprint = JSON.stringify([
             current.head,
             latestIssue.title,
-            latestIssue.description,
+            description,
             latestIssue.labels.filter((label) => label !== newSessionLabel),
             reviewedContext.fingerprint,
           ]);
