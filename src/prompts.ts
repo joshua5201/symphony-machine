@@ -6,6 +6,15 @@ import type { LinearIssue } from "./linear.js";
 import type { Job } from "./store.js";
 import { maintenanceDirections, type MaintenanceScan } from "./maintenance.js";
 
+export function blockedQuestion(text?: string): string | undefined {
+  return text
+    ?.trim()
+    .split(/\r?\n/)
+    .at(-1)
+    ?.match(/^SYMPHONY_BLOCKED_HUMAN (.+)$/)?.[1]
+    .trim();
+}
+
 export const executionSkill = {
   name: "symphony-execute",
   path: join(homedir(), ".agents", "skills", "symphony-execute", "SKILL.md"),

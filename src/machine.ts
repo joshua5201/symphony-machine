@@ -30,6 +30,7 @@ import { maintenanceDirections } from "./maintenance.js";
 import { targetKey, targetProjects, targetStateId } from "./targets.js";
 import type { DashboardSnapshot, DashboardTicket } from "./dashboard.js";
 import {
+  blockedQuestion,
   contract,
   renderPrompt,
   executionPrompt,
@@ -1509,18 +1510,18 @@ export class Machine {
             this.saveAgentResult(j);
             return;
           }
-          if (response.outcome !== "completed")
-            throw agentFailure(response, `Agent ${response.outcome}`);
-          const lastLine = response.text?.trim().split(/\r?\n/).at(-1);
-          const question = lastLine
-            ?.match(/^SYMPHONY_BLOCKED_HUMAN (.+)$/)?.[1]
-            .trim();
+          const question =
+            response.outcome === "completed" || response.outcome === "blocked"
+              ? blockedQuestion(response.text)
+              : undefined;
           if (question) {
             j.summary = question;
             j.awaitingWorkerProof = false;
             this.blockJob(r, j, "human-input", question);
             return;
           }
+          if (response.outcome !== "completed")
+            throw agentFailure(response, `Agent ${response.outcome}`);
           const latest = await this.linear.getIssue(issue.id);
           const pr = await git.findPr(j.workspace.branch);
           if (pr && pr.branch === j.workspace.branch && pr.base === r.branch)
@@ -1529,7 +1530,7 @@ export class Machine {
             j.awaitingWorkerProof &&
             latest.state === r.states.in_progress &&
             !this.skipIssue(latest) &&
-            lastLine === requestReview
+            response.text?.trim().split(/\r?\n/).at(-1) === requestReview
           ) {
             if (
               !pr ||

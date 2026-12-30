@@ -1125,7 +1125,7 @@ for (const provider of ["codex", "antigravity"] as const) {
       const question =
         "Which budget applies? Deployment needs an approved limit.";
       lead.finish({
-        outcome: "completed",
+        outcome: provider === "antigravity" ? "blocked" : "completed",
         text: "private notes\nSYMPHONY_BLOCKED_HUMAN " + question,
       });
       await f.machine.drain();

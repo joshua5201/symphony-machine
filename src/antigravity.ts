@@ -1,4 +1,4 @@
-import { renderPrompt } from "./prompts.js";
+import { blockedQuestion, renderPrompt } from "./prompts.js";
 import {
   AgyOwner,
   agyLaunchAuthorization,
@@ -958,6 +958,29 @@ export class AntigravityRunner {
       approvalDenied ||=
         Array.isArray(terminal?.denied_actions) &&
         terminal.denied_actions.length > 0;
+      // A failed Linear write may coexist with a valid terminal escalation.
+      // Only relay the blocker. Never treat this as successful delivery.
+      if (
+        (approvalDenied || permissionDenied || toolFailed) &&
+        swarmEnabled &&
+        textOutput &&
+        initialized &&
+        code === 0 &&
+        terminal?.status === "SUCCESS" &&
+        terminal.conversation_id === threadId &&
+        !["error", "interrupted", "print_timeout"].includes(
+          string(terminal.finished_reason),
+        ) &&
+        !invalidModel
+      ) {
+        const question = blockedQuestion(redact(string(terminal.response)));
+        if (question)
+          return {
+            threadId,
+            outcome: "blocked",
+            text: "SYMPHONY_BLOCKED_HUMAN " + question,
+          };
+      }
       if (
         approvalDenied ||
         terminal?.status === "WAITING" ||

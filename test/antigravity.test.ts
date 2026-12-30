@@ -645,6 +645,56 @@ test("a successful review result cannot mask a failed Linear read", async (t) =>
   }
 });
 
+test("Lead preserves only a terminal blocker after a failed Linear write or tool denial", async (t) => {
+  const marker =
+    "SYMPHONY_BLOCKED_HUMAN Which budget applies? Confirm before deployment.";
+  const writeError = {
+    event: "step_update",
+    step_update: {
+      step_type: "tool",
+      state: "ERROR",
+      tool_name: "call_mcp_tool",
+      tool_info: {
+        parameters: { ServerName: "official-linear", ToolName: "PostComment" },
+        output: "HTTP 422",
+      },
+    },
+  };
+  for (const denied of [true, false]) {
+    const { input, runner } = await fixture(t, {
+      events: denied ? [] : [writeError],
+      result: {
+        response: "private notes\n" + marker,
+        denied_actions: denied ? [{ action: "mcp" }] : [],
+      },
+    });
+    const result = await runner.run({
+      ...input,
+      ...lead,
+      outputFormat: "text",
+    });
+    assert.equal(result.outcome, "blocked");
+    assert.equal(result.text, marker);
+  }
+  for (const result of [
+    { response: marker + "\nSYMPHONY_REQUEST_REVIEW" },
+    { response: marker, conversation_id: "other" },
+    { response: marker, finished_reason: "print_timeout" },
+  ]) {
+    const { input, runner } = await fixture(t, {
+      events: [writeError],
+      result,
+    });
+    const response = await runner.run({
+      ...input,
+      ...lead,
+      outputFormat: "text",
+    });
+    assert.equal(response.outcome, "failed");
+    assert.equal(response.text, undefined);
+  }
+});
+
 test("blocks on denied actions even if agy reports success and returns a result", async (t) => {
   for (const options of [
     {
