@@ -290,7 +290,8 @@ export class CodexRunner {
           title: "Symphony Machine",
           version: "0.1.0",
         },
-        capabilities: { experimentalApi: false, requestAttestation: false },
+        // Codex requires this capability for granular approvals on threads and turns.
+        capabilities: { experimentalApi: true, requestAttestation: false },
       });
       this.send({ method: "initialized", params: {} });
       const account = object(

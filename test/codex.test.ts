@@ -8,6 +8,7 @@ const server = String.raw`
   const readline = require('node:readline');
   const config = JSON.parse(process.argv[1]);
   let next = 1;
+  let experimentalApi = false;
   const turns = new Map();
   const send = value => process.stdout.write(JSON.stringify(value) + '\n');
   const result = (message, value) => send({ id: message.id, result: value });
@@ -24,7 +25,10 @@ const server = String.raw`
     const message = JSON.parse(line);
     event('mock/request', message);
     if (message.method === 'initialize') {
+      experimentalApi = message.params.capabilities?.experimentalApi === true;
       if (!config.noInitialize) result(message, { userAgent: 'mock' });
+    } else if (message.params?.approvalPolicy?.granular && !experimentalApi) {
+      send({ id: message.id, error: { code: -32600, message: 'askForApproval.granular requires experimentalApi capability' } });
     } else if (message.method === 'account/read') {
       result(message, { account: { type: config.accountType || 'chatgpt' }, requiresOpenaiAuth: true });
     } else if (message.method === 'mcpServerStatus/list') {
