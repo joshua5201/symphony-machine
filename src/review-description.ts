@@ -2,7 +2,8 @@
 // and ignore only the changing value in a recognized Linear image node.
 export function reviewDescription(description: string): string {
   return description.replace(
-    /<linear-image(?: quality="preview")?>([^\n<]*)<\/linear-image>/g,
+    // Consume JSON strings as units. Alt text can contain literal markup.
+    /<linear-image(?: quality="preview")?>((?:[^"<\n]|"(?:[^"\\\n]|\\.)*")*)<\/linear-image>/g,
     (node, body: string) => {
       let image;
       try {

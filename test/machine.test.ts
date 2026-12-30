@@ -1815,6 +1815,16 @@ test("only the Linear image source signature is volatile", () => {
   }
 });
 
+test("literal markup in alt text survives rotation and remains reviewable", () => {
+  for (const alt of ["Items < 5", 'Grid "A" </linear-image>']) {
+    const withAlt = (signature: string, label: string) =>
+      imageNode(signature).replace('"Grid"', JSON.stringify(label));
+    const before = reviewDescription(withAlt("first", alt));
+    assert.equal(before, reviewDescription(withAlt("next", alt)));
+    assert.notEqual(before, reviewDescription(withAlt("next", alt + "!")));
+  }
+});
+
 test("a signature refresh during review preserves the verdict and prevents a duplicate poll after restart", async (t) => {
   for (const decision of ["ready_to_merge", "needs_changes"] as const) {
     const task = issue(1, {
