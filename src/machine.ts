@@ -1246,7 +1246,12 @@ export class Machine {
     });
     this.log("job_started", { job: j.id, issue: j.identifier, role: j.role });
   }
-  private blockJob(r: Repo, j: Job, kind?: JobFailure["kind"]) {
+  private blockJob(
+    r: Repo,
+    j: Job,
+    kind?: JobFailure["kind"],
+    question?: string,
+  ) {
     const review = j.role === "review";
     const provider =
       j.route?.provider === "antigravity" ? "Antigravity" : "Codex";
@@ -1261,7 +1266,8 @@ export class Machine {
           : kind === "permission"
             ? `The Antigravity session was denied tool approval again after two retries. Check the saved session and resolve the permission before clearing \`${this.config.linear.needs_human_label}\`.`
             : kind === "human-input"
-              ? `The unattended session requested human input. Check the saved session and record the decision before clearing \`${this.config.linear.needs_human_label}\`.`
+              ? (question ??
+                `The unattended session requested human input. Check the saved session and record the decision before clearing \`${this.config.linear.needs_human_label}\`.`)
               : "The agent did not complete this attempt. Check the runner diagnostics and saved session for the failure.";
     const pr = j.prNumber
       ? ` PR: https://github.com/${r.github}/pull/${j.prNumber}.`
@@ -1272,11 +1278,13 @@ export class Machine {
       this.sync({
         issueId: j.issueId,
         state: r.states.blocked,
-        fromStates: review
-          ? [queue]
-          : j.awaitingWorkerProof
-            ? [queue, r.states.in_progress, r.states.review]
-            : [queue, r.states.in_progress],
+        fromStates: question
+          ? [queue, r.states.in_progress, r.states.blocked]
+          : review
+            ? [queue]
+            : j.awaitingWorkerProof
+              ? [queue, r.states.in_progress, r.states.review]
+              : [queue, r.states.in_progress],
         addLabels: needsHuman
           ? [this.config.linear.needs_human_label]
           : undefined,
@@ -1503,6 +1511,16 @@ export class Machine {
           }
           if (response.outcome !== "completed")
             throw agentFailure(response, `Agent ${response.outcome}`);
+          const lastLine = response.text?.trim().split(/\r?\n/).at(-1);
+          const question = lastLine
+            ?.match(/^SYMPHONY_BLOCKED_HUMAN (.+)$/)?.[1]
+            .trim();
+          if (question) {
+            j.summary = question;
+            j.awaitingWorkerProof = false;
+            this.blockJob(r, j, "human-input", question);
+            return;
+          }
           const latest = await this.linear.getIssue(issue.id);
           const pr = await git.findPr(j.workspace.branch);
           if (pr && pr.branch === j.workspace.branch && pr.base === r.branch)
@@ -1511,7 +1529,7 @@ export class Machine {
             j.awaitingWorkerProof &&
             latest.state === r.states.in_progress &&
             !this.skipIssue(latest) &&
-            response.text?.trim().split(/\r?\n/).at(-1) === requestReview
+            lastLine === requestReview
           ) {
             if (
               !pr ||

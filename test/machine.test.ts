@@ -1105,6 +1105,40 @@ test("a Lead can work alone with unusable worker defaults and use a corrected ti
   );
 });
 
+for (const provider of ["codex", "antigravity"] as const) {
+  test(
+    provider +
+      " Lead can escalate a question through the coordinator when Linear writes fail",
+    async (t) => {
+      const task = issue(1, { labels: ["Direct"] });
+      const f = await fixture(t, [task]);
+      if (provider === "antigravity")
+        f.config.repositories[0].agents = { lead: neon };
+      const agent = provider === "antigravity" ? f.agy : f.codex;
+      await f.machine.tick(1000);
+      await until(() => agent.runs.length === 1);
+      const lead = agent.runs[0];
+      assert.match(lead.input.developerInstructions!, /SYMPHONY_BLOCKED_HUMAN/);
+      // The state write can succeed even if the comment and label failed.
+      if (provider === "codex")
+        await f.linear.updateIssue(task.id, { state: "Blocked" });
+      const question =
+        "Which budget applies? Deployment needs an approved limit.";
+      lead.finish({
+        outcome: "completed",
+        text: "private notes\nSYMPHONY_BLOCKED_HUMAN " + question,
+      });
+      await f.machine.drain();
+      const latest = f.linear.issues.get(task.id)!;
+      assert.equal(latest.state, "Blocked");
+      assert.ok(latest.labels.includes("needs-human"));
+      assert.equal(f.linear.comments.length, 1);
+      assert.ok(f.linear.comments[0].body.includes(question));
+      assert.ok(!f.linear.comments[0].body.includes("private notes"));
+    },
+  );
+}
+
 test("execution invokes the original skill with headless repository and worktree context", async (t) => {
   const f = await fixture(t, [issue(1)]);
   f.config.codex.workflow = join(

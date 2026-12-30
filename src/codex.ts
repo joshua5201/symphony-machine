@@ -131,6 +131,18 @@ export function parseResult(text: string): AgentResult {
   };
 }
 
+// Reject MCP prompts at the source so the agent sees the denied call
+// and can report a blocker without interrupting its turn.
+const approvalPolicy = {
+  granular: {
+    sandbox_approval: true,
+    rules: true,
+    skill_approval: true,
+    request_permissions: true,
+    mcp_elicitations: false,
+  },
+};
+
 interface ActiveRun {
   threadId: string;
   outputFormat: "text" | "json";
@@ -313,7 +325,7 @@ export class CodexRunner {
             : {}),
           cwd: input.cwd,
           sandbox: "workspace-write",
-          approvalPolicy: "on-request",
+          approvalPolicy,
           approvalsReviewer: "auto_review",
           ...(input.model ? { model: input.model } : {}),
           ...(input.config ? { config: input.config } : {}),
@@ -363,7 +375,7 @@ export class CodexRunner {
         await this.request("turn/start", {
           threadId,
           cwd: input.cwd,
-          approvalPolicy: "on-request",
+          approvalPolicy,
           approvalsReviewer: "auto_review",
           sandboxPolicy: {
             type: "workspaceWrite",

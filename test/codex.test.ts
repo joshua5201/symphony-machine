@@ -130,7 +130,7 @@ test("initializes managed ChatGPT auth, streams separate concurrent threads, and
   const params = start.params as Record<string, unknown>;
   assert.equal(params.model, "my-model");
   assert.equal(params.effort, "xhigh");
-  assert.equal(params.approvalPolicy, "on-request");
+
   assert.equal(params.approvalsReviewer, "auto_review");
   assert.deepEqual(params.sandboxPolicy, {
     type: "workspaceWrite",
@@ -156,6 +156,26 @@ test("initializes managed ChatGPT auth, streams separate concurrent threads, and
     config: { "agents.enabled": false },
   });
   assert.equal(resumed.outcome, "completed");
+  for (const call of requests().filter((call) =>
+    ["thread/start", "thread/resume", "turn/start"].includes(
+      String(call.method),
+    ),
+  )) {
+    const policy = (call.params as Record<string, unknown>).approvalPolicy;
+    assert.deepEqual(
+      policy,
+      {
+        granular: {
+          sandbox_approval: true,
+          rules: true,
+          skill_approval: true,
+          request_permissions: true,
+          mcp_elicitations: false,
+        },
+      },
+      String(call.method),
+    );
+  }
   assert.equal(resumed.threadId, a.threadId);
   assert.equal(
     requests().filter(

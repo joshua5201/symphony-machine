@@ -2,6 +2,12 @@
 
 Start with the [README quick start](../README.md#quick-start). This guide covers setup variations and operating an existing installation. Settings live in the gitignored `symphony.yaml`; use the [annotated example](../symphony.example.yaml) as the configuration reference.
 
+## Unattended decisions
+
+Symphony sets `approvalPolicy.granular.mcp_elicitations` to `false` on Codex thread creation, resume and turn start. Codex rejects MCP prompts and returns control to the agent. Other approval categories retain automatic review. Update and restart each execution host to apply the policy.
+
+When a decision is required, Lead records the question, impact and recovery condition in Linear and marks the issue Blocked with the configured human label. If the agent cannot write to Linear, a final line beginning with `SYMPHONY_BLOCKED_HUMAN ` supplies the ticket-safe text to the coordinator. This fallback requires a completed turn. A provider interruption before handoff may still require inspection of the saved session.
+
 ## Agent installation
 
 The installer links `symphony-intake` and `symphony-execute` individually under `~/.agents/skills`, and `WORKFLOW.md` and `LINEAR-CONTRACT.md` under `~/.agents/workflows`. Parent directories must be real directories so unrelated skills can coexist. Reinstalling keeps correct links and refuses conflicting content; it checks all destinations before changing anything.
