@@ -421,6 +421,7 @@ test("remote review carries the existing post guard and reports tool permission 
           threadId: "existing",
           outcome: "blocked",
           failure: "permission",
+          linearFailure: { tool: "RetrieveEntities", status: 403 },
         };
       },
     },
@@ -442,5 +443,6 @@ test("remote review carries the existing post guard and reports tool permission 
     threadId: "existing",
     outcome: "blocked",
     failure: "permission",
+    linearFailure: { tool: "RetrieveEntities", status: 403 },
   });
 });

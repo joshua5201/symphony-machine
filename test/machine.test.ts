@@ -1594,7 +1594,11 @@ test("execution failure moves the ticket to Blocked and Todo resumes the same th
   assert.equal(f.store.jobs()[0].status, "blocked");
   assert.match(f.store.jobs()[0].summary!, /Inference failed/);
   assert.equal(f.linear.issues.get(task.id)!.state, "Blocked");
-  assert.match(f.linear.comments[0].body, /Execution stopped.*Todo/);
+  assert.match(
+    f.linear.comments[0].body,
+    /Execution stopped.*cause unknown.*Todo/,
+  );
+  assert.doesNotMatch(f.linear.comments[0].body, /Inference failed/);
   await f.machine.tick(3_000);
   assert.equal(f.codex.runs.length, 1);
   await f.linear.updateIssue(task.id, { state: "Todo" });
@@ -2757,10 +2761,13 @@ test("Antigravity retry cannot hand off a PR that Linear replaced during the run
   assert.deepEqual(f.linear.updates, []);
 });
 
-for (const blocker of ["owner input", "external prerequisite"] as const) {
+for (const blocker of [
+  "unclassified block",
+  "external prerequisite",
+] as const) {
   test(`Antigravity does not retry a review for ${blocker}`, async (t) => {
     const { f, task } = await retryReviewFixture(t);
-    if (blocker === "owner input") {
+    if (blocker === "unclassified block") {
       f.agy.runs[0].finish({
         outcome: "blocked",
         error: "The reviewer asked the owner a question",
@@ -2779,10 +2786,7 @@ for (const blocker of ["owner input", "external prerequisite"] as const) {
     await f.machine.tick(2_000);
     assert.equal(f.agy.runs.length, 1);
     assert.equal(f.linear.issues.get(task.id)?.state, "Blocked");
-    assert.deepEqual(
-      f.linear.issues.get(task.id)?.labels,
-      blocker === "external prerequisite" ? [] : ["needs-human"],
-    );
+    assert.deepEqual(f.linear.issues.get(task.id)?.labels, []);
   });
 }
 
@@ -2892,7 +2896,10 @@ for (const scenario of [
       latest.labels,
       scenario === "human" ? ["Feature", "needs-human"] : ["Feature"],
     );
-    if (!blocked) assert.equal(f.store.jobs()[0].reviewedHead, undefined);
+    if (!blocked) {
+      assert.equal(f.store.jobs()[0].reviewedHead, undefined);
+      assert.match(f.linear.comments[0].body, /Missing GitHub COMMENT review/);
+    }
   });
 }
 
@@ -3049,4 +3056,93 @@ for (const scenario of [
       assert.equal(f.linear.issues.get(task.id)?.state, "Ready to merge");
     }
   });
+}
+
+test("remote Codex capability failure gives a safe node-specific recovery path", async (t) => {
+  const nodes = new FakeNodes();
+  const task = issue(1);
+  const f = await fixture(t, [task], [], nodes);
+  f.config.repositories[0].nodes = { lead: "mac-worker" };
+  await f.machine.tick(1000);
+  await until(() => nodes.runs.length === 1);
+  nodes.finish(nodes.runs[0].id, {
+    outcome: "failed",
+    error: "fake-secret /private/log",
+    capabilityFailure: "thread/start",
+  });
+  await f.machine.drain();
+  const body = f.linear.comments[0].body;
+  assert.match(
+    body,
+    /Execution stopped.*mac-worker.*Codex.*thread\/start.*experimentalApi.*Todo/,
+  );
+  assert.doesNotMatch(body, /fake-secret|private|human input/);
+  assert.deepEqual(f.linear.issues.get(task.id)?.labels, []);
+});
+
+test("stopped reviews report a safe operation and require checking the posted decision", async (t) => {
+  for (const tool of [
+    "RetrieveEntities",
+    "PostComment",
+    "get_issue_fake-secret",
+  ]) {
+    const nodes = tool === "RetrieveEntities" ? undefined : new FakeNodes();
+    const { f, task } = await retryReviewFixture(t, nodes);
+    const result = {
+      outcome: "failed" as const,
+      error: "fake-secret /private/file",
+      linearFailure: { tool, status: 422 },
+    };
+    if (nodes) nodes.finish(nodes.runs[0].id, result);
+    else {
+      f.github.reviews.push(postedReview(f.agy.runs[0].input));
+      f.agy.runs[0].finish(result);
+    }
+    await f.machine.drain();
+    const body = f.linear.comments[0].body;
+    assert.match(
+      body,
+      /Independent review stopped.*Antigravity.*Linear MCP.*HTTP 422.*pull\/1.*current PR head.*In Review/,
+    );
+    assert.match(
+      body,
+      tool === "RetrieveEntities"
+        ? /read .*RetrieveEntities/
+        : tool === "PostComment"
+          ? /write .*PostComment/
+          : /operation unknown/,
+    );
+    assert.doesNotMatch(body, /fake-secret|private/);
+    assert.equal(f.linear.issues.get(task.id)?.state, "Blocked");
+    assert.deepEqual(f.linear.issues.get(task.id)?.labels, []);
+  }
+});
+
+for (const provider of ["codex", "antigravity"] as const) {
+  test(
+    provider + " Lead's successful Linear escalation is not duplicated",
+    async (t) => {
+      const task = issue(1);
+      const f = await fixture(t, [task]);
+      if (provider === "antigravity")
+        f.config.repositories[0].agents = { lead: neon };
+      const agent = provider === "antigravity" ? f.agy : f.codex;
+      await f.machine.tick(1000);
+      await until(() => agent.runs.length === 1);
+      const question =
+        "Which budget applies? Deployment is blocked until the limit is confirmed.";
+      await f.linear.comment(task.id, question);
+      await f.linear.updateIssue(task.id, {
+        state: "Blocked",
+        addLabels: ["needs-human"],
+      });
+      agent.runs[0].finish({
+        outcome: "completed",
+        text: "Recorded decision request.",
+      });
+      await f.machine.drain();
+      assert.deepEqual(f.linear.comments, [{ id: task.id, body: question }]);
+      assert.equal(f.store.jobs()[0].status, "blocked");
+    },
+  );
 }

@@ -48,6 +48,15 @@ const runResult = z.object({
     .optional(),
   text: z.string().optional(),
   error: z.string().optional(),
+  linearFailure: z
+    .object({
+      tool: z.string().optional(),
+      status: z.number().int().min(400).max(599).optional(),
+    })
+    .optional(),
+  capabilityFailure: z
+    .enum(["thread/start", "thread/resume", "turn/start"])
+    .optional(),
   failure: z
     .enum(["auth", "transient", "missing-thread", "permission"])
     .optional(),

@@ -44,6 +44,8 @@ export interface RunResult {
   result?: AgentResult;
   text?: string;
   error?: string;
+  linearFailure?: { tool?: string; status?: number };
+  capabilityFailure?: "thread/start" | "thread/resume" | "turn/start";
   failure?: "auth" | "transient" | "missing-thread" | "permission";
 }
 
@@ -389,7 +391,10 @@ export class CodexRunner {
           },
           input: [
             { type: "text", text: input.prompt },
-            ...(input.skills ?? []).map((skill) => ({ type: "skill", ...skill })),
+            ...(input.skills ?? []).map((skill) => ({
+              type: "skill",
+              ...skill,
+            })),
           ],
           ...(input.model ? { model: input.model } : {}),
           ...(input.reasoning ? { effort: input.reasoning } : {}),
@@ -409,6 +414,17 @@ export class CodexRunner {
         threadId,
         outcome: active?.stop?.outcome ?? "failed",
         error: message,
+        ...(message.includes(
+          "askForApproval.granular requires experimentalApi capability",
+        )
+          ? {
+              capabilityFailure: active
+                ? "turn/start"
+                : resuming
+                  ? "thread/resume"
+                  : "thread/start",
+            }
+          : {}),
         failure:
           error instanceof SharedAuthError
             ? "auth"
@@ -639,6 +655,9 @@ export class CodexRunner {
         id: message.id,
         result: { action: "cancel", content: null, _meta: null },
       });
+      // The MCP caller handles cancellation. It may still have independent work,
+      // and an unscoped elicitation must never interrupt other turns.
+      return;
     } else {
       this.send({
         id: message.id,

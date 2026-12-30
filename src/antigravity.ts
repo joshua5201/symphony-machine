@@ -217,6 +217,15 @@ const reviewDeniedLinearWrites = [
   "update_issue",
   "update_comment",
 ];
+// The permissions lists are also the disclosure boundary for tool names.
+// Recognizing a diagnostic must never add a tool to the permissions lists.
+export function linearOperation(tool?: string) {
+  if (!tool) return;
+  if (linearReads.includes(tool) || tool === "GetPullRequestFile")
+    return { tool, action: "read" };
+  if (reviewDeniedLinearWrites.includes(tool)) return { tool, action: "write" };
+}
+
 const githubReview = "command(gh pr review)";
 const githubReads = [
   "pr view",
@@ -606,6 +615,7 @@ export class AntigravityRunner {
     planning?: Awaited<ReturnType<typeof prepareAgyPlanningWorkspace>>,
   ): Promise<RunResult> {
     let threadId = input.threadId ?? "";
+    let linearFailure: RunResult["linearFailure"];
     const failureResult = (
       error: string,
       failure?: RunResult["failure"],
@@ -615,6 +625,7 @@ export class AntigravityRunner {
       outcome,
       error,
       ...(failure ? { failure } : {}),
+      ...(linearFailure ? { linearFailure } : {}),
     });
     const interrupted = () =>
       failureResult("Run was aborted", undefined, "interrupted");
@@ -823,7 +834,6 @@ export class AntigravityRunner {
     let protocolError: string | undefined;
     let permissionDenied = false;
     let approvalDenied = false;
-    let toolFailed = false;
     let authenticationRequired = false;
     let conversationMissing = false;
     let transient = false;
@@ -917,7 +927,19 @@ export class AntigravityRunner {
             object(tool.parameters).ServerName === this.linearServer)
         ) {
           diagnose(output);
-          toolFailed = true;
+          const operation = linearOperation(
+            name === "call_mcp_tool"
+              ? string(object(tool.parameters).ToolName)
+              : name.slice(`mcp_${this.linearServer}_`.length),
+          );
+          const status = output.match(
+            /\b(?:HTTP|status(?: code)?)[: =]+([45]\d\d)\b/i,
+          )?.[1];
+          // Keep one coherent failure, never the tool output or parameters.
+          linearFailure ??= {
+            ...(operation ? { tool: operation.tool } : {}),
+            ...(status ? { status: Number(status) } : {}),
+          };
         }
       } else if (event.event === "result") {
         if (terminal) {
@@ -961,7 +983,7 @@ export class AntigravityRunner {
       // A failed Linear write may coexist with a valid terminal escalation.
       // Only relay the blocker. Never treat this as successful delivery.
       if (
-        (approvalDenied || permissionDenied || toolFailed) &&
+        (approvalDenied || permissionDenied || linearFailure) &&
         swarmEnabled &&
         textOutput &&
         initialized &&
@@ -1013,7 +1035,7 @@ export class AntigravityRunner {
         );
       if (
         transient &&
-        (toolFailed ||
+        (linearFailure ||
           code !== 0 ||
           terminal?.status !== "SUCCESS" ||
           terminal.finished_reason === "error")
@@ -1022,7 +1044,7 @@ export class AntigravityRunner {
           "Antigravity encountered a temporary service or connection failure",
           "transient",
         );
-      if (toolFailed)
+      if (linearFailure)
         return failureResult(
           "An official Linear MCP tool call failed during the Antigravity run",
         );

@@ -641,7 +641,11 @@ test("a successful review result cannot mask a failed Linear read", async (t) =>
     const response = await runner.run({ ...input, role: "review" });
     assert.equal(response.outcome, "failed");
     assert.equal(response.result, undefined);
-    if (output === "HTTP 503") assert.equal(response.failure, "transient");
+    assert.equal(response.linearFailure?.tool, "GetPullRequestFile");
+    if (output === "HTTP 503") {
+      assert.equal(response.failure, "transient");
+      assert.equal(response.linearFailure.status, 503);
+    }
   }
 });
 
@@ -925,4 +929,32 @@ test("review retries distinguish CLI confirmation diagnostics from file errors",
   const denied = await cli.runner.run({ ...cli.input, role: "review" });
   assert.equal(denied.outcome, "blocked");
   assert.equal(denied.failure, "permission");
+});
+
+test("Linear failures retain only recognized tool names and HTTP status", async (t) => {
+  for (const tool of ["PostComment", "get_issue", "get_issue_fake-secret"]) {
+    const { input, runner } = await fixture(t, {
+      events: [
+        {
+          event: "step_update",
+          step_update: {
+            step_type: "tool",
+            state: "ERROR",
+            tool_name: "mcp_official-linear_" + tool,
+            tool_info: {
+              parameters: { body: "fake-secret" },
+              output: "HTTP 422 /private/fake-secret",
+            },
+          },
+        },
+      ],
+    });
+    const result = await runner.run({ ...input, role: "review" });
+    assert.equal(result.outcome, "failed");
+    assert.deepEqual(
+      result.linearFailure,
+      tool.includes("secret") ? { status: 422 } : { tool, status: 422 },
+    );
+    assert.doesNotMatch(JSON.stringify(result), /fake-secret|private/);
+  }
 });

@@ -6,6 +6,10 @@ Start with the [README quick start](../README.md#quick-start). This guide covers
 
 Symphony sets `approvalPolicy.granular.mcp_elicitations` to `false` on Codex thread creation, resume and turn start. Codex rejects MCP prompts and returns control to the agent. Other approval categories retain automatic review. Update and restart each execution host to apply the policy.
 
+If an MCP prompt still reaches the unattended client, it cancels the prompt and lets the agent continue authorized work. A technical failure can block a ticket without requesting a decision.
+
+For a stopped execution or review, check the node and provider in the Linear comment. Known Linear MCP failures include the recognized operation and HTTP status when available. Unknown details stay unknown. Check the indicated node's diagnostics before requeuing. For review failures, compare any published GitHub review with the current head and decision before resuming. A stopped attempt grants no approval.
+
 When a decision is required, Lead records the question, impact and recovery condition in Linear and marks the issue Blocked with the configured human label. If the agent cannot write to Linear, a final line beginning with `SYMPHONY_BLOCKED_HUMAN ` supplies the ticket-safe text to the coordinator. This fallback requires a completed turn. A provider interruption before handoff may still require inspection of the saved session.
 
 ## Agent installation

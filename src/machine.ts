@@ -12,6 +12,7 @@ import {
   type TargetHealth,
 } from "./github.js";
 import {
+  linearOperation,
   postedReviewDecisions,
   type AntigravityRunner,
   transientFailure,
@@ -79,9 +80,15 @@ type Sync = {
   comment?: string;
 };
 class JobFailure extends Error {
+  // Only fixed coordinator messages may be copied to a ticket verbatim.
+  static handoff(detail: string) {
+    return new JobFailure(detail, undefined, detail + ".");
+  }
+
   constructor(
     message: string,
-    readonly kind?: RunResult["failure"] | "human-input",
+    readonly kind?: RunResult["failure"],
+    readonly detail?: string,
   ) {
     super(message);
   }
@@ -96,11 +103,43 @@ class NodeAuthError extends Error {
   }
 }
 
+// Never forward raw CLI errors, tool arguments or server-provided reasons to Linear.
+function failureDetail(response: RunResult): string | undefined {
+  if (response.linearFailure) {
+    const { tool, status } = response.linearFailure;
+    const operation = linearOperation(tool);
+    const action = operation
+      ? `${operation.action} (${operation.tool})`
+      : "operation unknown";
+    const cause = status ? `HTTP ${status}` : "underlying cause unknown";
+    return `Linear MCP call failed: ${action}, ${cause}. Check the operation and Linear connection on this node.`;
+  }
+  if (
+    response.capabilityFailure ||
+    response.error ===
+      "askForApproval.granular requires experimentalApi capability"
+  )
+    return `Codex ${response.capabilityFailure ?? "operation (unknown)"} failed: granular approvals require experimentalApi. Verify this node is running the updated client and restart it after draining work.`;
+  if (
+    /^item\/(?:commandExecution|fileChange|permissions)\/requestApproval requires human input/.test(
+      response.error ?? "",
+    )
+  )
+    return "Codex canceled an approval request. Check the required permissions on this node before retrying.";
+  if (
+    response.error === "An Antigravity operation failed with a permission error"
+  )
+    return "Antigravity reported a permission error. Check the node's tool permissions.";
+  if (response.outcome === "blocked" && !response.failure)
+    return "The session was blocked without a decision request. Check the node's tool permissions and session diagnostics. The exact cause is unknown.";
+}
+
 function agentFailure(response: RunResult, fallback: string): Error {
   if (response.failure === "auth") return new SharedAuthError("Codex");
   return new JobFailure(
     response.error ?? fallback,
-    response.outcome === "blocked" ? "human-input" : response.failure,
+    response.failure,
+    failureDetail(response),
   );
 }
 const requestReview = "SYMPHONY_REQUEST_REVIEW";
@@ -323,6 +362,7 @@ export class Machine {
               throw new JobFailure(
                 "Temporary GitHub workflow override lookup failure",
                 "transient",
+                "Check access to the GitHub workflow override at the reviewed head.",
               );
             throw error;
           });
@@ -1207,8 +1247,11 @@ export class Machine {
           const r = this.config.repositories.find(
             (repo) => repo.id === j.repo,
           )!;
-          const kind = error instanceof JobFailure ? error.kind : undefined;
-          if (kind === "transient" && j.transientRetryAt === undefined) {
+          const failure = error instanceof JobFailure ? error : undefined;
+          if (
+            failure?.kind === "transient" &&
+            j.transientRetryAt === undefined
+          ) {
             const interval =
               j.role === "execution"
                 ? this.config.polling.linear_seconds
@@ -1217,7 +1260,7 @@ export class Machine {
             j.status = "waiting";
             save();
           } else {
-            this.blockJob(r, j, kind);
+            this.blockJob(r, j, failure);
           }
         } else {
           j.status = "failed";
@@ -1247,32 +1290,36 @@ export class Machine {
     });
     this.log("job_started", { job: j.id, issue: j.identifier, role: j.role });
   }
-  private blockJob(
-    r: Repo,
-    j: Job,
-    kind?: JobFailure["kind"],
-    question?: string,
-  ) {
+  private blockJob(r: Repo, j: Job, failure?: JobFailure, question?: string) {
     const review = j.role === "review";
     const provider =
       j.route?.provider === "antigravity" ? "Antigravity" : "Codex";
     const phase = review ? "Independent review" : "Execution";
     const queue = review ? r.states.review : r.states.todo;
-    const needsHuman = kind === "human-input" || kind === "permission";
-    const reason =
-      kind === "missing-thread"
-        ? `The saved ${provider} session could not be loaded. Add \`${newSessionLabel}\` to start a fresh session.`
-        : kind === "transient"
-          ? `The ${provider} connection failed again after one retry. Check connectivity before requeuing.`
-          : kind === "permission"
-            ? `The Antigravity session was denied tool approval again after two retries. Check the saved session and resolve the permission before clearing \`${this.config.linear.needs_human_label}\`.`
-            : kind === "human-input"
-              ? (question ??
-                `The unattended session requested human input. Check the saved session and record the decision before clearing \`${this.config.linear.needs_human_label}\`.`)
-              : "The agent did not complete this attempt. Check the runner diagnostics and saved session for the failure.";
+    const node = this.jobNode(r, j.role, j);
+    const kind = failure?.kind;
+    const needsHuman = !!question || kind === "permission";
+    let reason = question ?? failure?.detail;
+    if (kind === "missing-thread")
+      reason = `The saved ${provider} session could not be loaded. Add \`${newSessionLabel}\` to start a fresh session.`;
+    if (kind === "transient")
+      reason = `The service or connection failed again after one retry. ${reason ?? "Check connectivity on this node."}`;
+    if (kind === "permission") {
+      const attempts =
+        (j.reviewRetry?.denials ?? 0) > maxReviewPermissionRetries
+          ? "denied tool approval again after two retries"
+          : "denied tool approval without a resumable conversation";
+      reason = `The Antigravity session was ${attempts}. ${failure?.detail ? failure.detail + " " : ""}Check the saved session and resolve the permission before clearing \`${this.config.linear.needs_human_label}\`.`;
+    }
+    reason ??=
+      "Operation and cause unknown. Check the runner diagnostics and saved session on this node.";
     const pr = j.prNumber
       ? ` PR: https://github.com/${r.github}/pull/${j.prNumber}.`
       : "";
+    const reviewCheck =
+      review && pr
+        ? " Check any posted review against the current PR head and its decision before resuming. A stopped run does not grant approval."
+        : "";
     j.status = "blocked";
     j.transientRetryAt = undefined;
     this.saveAgentResult(j, () => {
@@ -1289,7 +1336,7 @@ export class Machine {
         addLabels: needsHuman
           ? [this.config.linear.needs_human_label]
           : undefined,
-        comment: `${phase} stopped. ${reason}${pr} When resolved, move this issue to **${queue}** to continue.`,
+        comment: `${phase} stopped. ${node} / ${provider}. ${reason}${pr}${reviewCheck} When resolved, move this issue to **${queue}** to continue.`,
       });
     });
   }
@@ -1517,7 +1564,7 @@ export class Machine {
           if (question) {
             j.summary = question;
             j.awaitingWorkerProof = false;
-            this.blockJob(r, j, "human-input", question);
+            this.blockJob(r, j, undefined, question);
             return;
           }
           if (response.outcome !== "completed")
@@ -1540,7 +1587,7 @@ export class Machine {
               pr.draft ||
               !prChecksReady(pr)
             )
-              throw new JobFailure(
+              throw JobFailure.handoff(
                 "Antigravity delivery requires an open, verified PR on the ticket branch",
               );
             j.awaitingWorkerProof = false;
@@ -1572,7 +1619,13 @@ export class Machine {
                   ? "waiting"
                   : "blocked";
           if (latest.state === r.states.todo && !this.skipIssue(latest)) {
-            this.blockJob(r, j);
+            this.blockJob(
+              r,
+              j,
+              JobFailure.handoff(
+                "The Lead finished without advancing the ticket from Todo",
+              ),
+            );
             return;
           }
           this.saveAgentResult(j);
@@ -1628,7 +1681,8 @@ export class Machine {
     for (const issue of issues) {
       const old = this.job(r.id, issue.id, "review");
       if (old && this.active.has(old.id)) continue;
-      if (old?.fingerprint) old.fingerprint = reviewFingerprint(old.fingerprint);
+      if (old?.fingerprint)
+        old.fingerprint = reviewFingerprint(old.fingerprint);
       const pending = old && this.hasNodeOperation(old, "run");
       if (
         !pending &&
@@ -1792,7 +1846,7 @@ export class Machine {
               "permission",
             );
           if (inconsistentReview)
-            throw new JobFailure(
+            throw JobFailure.handoff(
               "GitHub COMMENT review evidence changed or conflicts for the current attempt",
             );
           const common = contract(this.config, r);
@@ -1860,6 +1914,7 @@ export class Machine {
               throw new JobFailure(
                 response.error ?? "Tool approval denied",
                 "permission",
+                failureDetail(response),
               );
             }
             j.status = "waiting";
@@ -1875,7 +1930,7 @@ export class Machine {
               j.route?.provider === "antigravity") &&
             result.prNumber !== number
           )
-            throw new JobFailure(
+            throw JobFailure.handoff(
               "Reviewer did not return the assigned PR number",
             );
           j.transientRetryAt = undefined;
@@ -1894,7 +1949,7 @@ export class Machine {
               ? "blocked_human"
               : result.decision;
           if (postedDecision && decision !== postedDecision)
-            throw new JobFailure(
+            throw JobFailure.handoff(
               "Reviewer result conflicts with the posted GitHub COMMENT review decision",
             );
           if (
@@ -1907,7 +1962,7 @@ export class Machine {
               decision,
             )
           )
-            throw new JobFailure(
+            throw JobFailure.handoff(
               "Missing GitHub COMMENT review for the current attempt, decision and PR head",
             );
           j.reviewRetry = undefined;

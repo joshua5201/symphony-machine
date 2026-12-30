@@ -27,7 +27,7 @@ const server = String.raw`
     if (message.method === 'initialize') {
       experimentalApi = message.params.capabilities?.experimentalApi === true;
       if (!config.noInitialize) result(message, { userAgent: 'mock' });
-    } else if (message.params?.approvalPolicy?.granular && !experimentalApi) {
+    } else if (message.params?.approvalPolicy?.granular && (!experimentalApi || message.method === config.rejectCapability)) {
       send({ id: message.id, error: { code: -32600, message: 'askForApproval.granular requires experimentalApi capability' } });
     } else if (message.method === 'account/read') {
       result(message, { account: { type: config.accountType || 'chatgpt' }, requiresOpenaiAuth: true });
@@ -47,13 +47,18 @@ const server = String.raw`
       // Events can arrive before the response to turn/start.
       event('turn/started', { threadId, turn: { id: turnId, status: 'inProgress' } });
       result(message, { turn: { id: turnId, status: 'inProgress', items: [] } });
-      if (config.crash) process.exit(3);
+      if (config.elicit) {
+        if (turns.size === 2) send({id: 'elicit', method:'mcpServer/elicitation/request',
+          params: config.elicit === 'scoped' ? {threadId,turnId} : {}});
+      } else if (config.crash) process.exit(3);
       else if (config.approval && !message.params.input[0].text.includes('safe')) {
         send({ id: 'approval-1', method: config.approval, params: { threadId, turnId, itemId: 'exec', reason: 'Needs permission' } });
       } else if (!config.wait) {
         if (config.earlyCompletion) done(threadId, turnId);
         else setTimeout(() => done(threadId, turnId, config.status || 'completed', config.text ?? (config.invalid ? '{"decision":"oops"}' : value(threadId))), threadId === 'thread-1' ? 15 : 1);
       }
+    } else if (message.id === 'elicit') {
+      for (const [id, turn] of turns) done(id, turn, config.failAfterCancel && id === 'thread-2' ? 'failed' : 'completed');
     } else if (message.method === 'turn/interrupt') {
       result(message, {});
       setTimeout(() => event('turn/completed', { threadId: message.params.threadId, turn: { id: message.params.turnId, status: 'interrupted', items: [] } }), config.delayInterrupt || 0);
@@ -483,3 +488,51 @@ async function until(predicate: () => boolean): Promise<void> {
     await new Promise((resolve) => setTimeout(resolve, 5));
   }
 }
+
+test(
+  "MCP cancellation leaves both turns live and respects subsequent failures",
+  { timeout: 10000 },
+  async (t) => {
+    for (const elicit of ["scoped", "unscoped"]) {
+      const { runner, requests } = setup({
+        elicit,
+        failAfterCancel: elicit === "scoped",
+      });
+      t.after(() => runner.close());
+      const results = await Promise.all(
+        ["one", "two"].map((prompt) => runner.run({ cwd: "/tmp", prompt })),
+      );
+      assert.deepEqual(
+        requests()
+          .filter((call) => call.id === "elicit")
+          .map((call) => call.result),
+        [{ action: "cancel", content: null, _meta: null }],
+      );
+      assert.ok(!requests().some((call) => call.method === "turn/interrupt"));
+      assert.deepEqual(
+        results.map((r) => r.outcome).sort(),
+        elicit === "scoped"
+          ? ["completed", "failed"]
+          : ["completed", "completed"],
+      );
+    }
+  },
+);
+
+test("reports the Codex operation rejected for missing capability", async (t) => {
+  for (const rejectCapability of [
+    "thread/start",
+    "thread/resume",
+    "turn/start",
+  ]) {
+    const { runner } = setup({ rejectCapability });
+    t.after(() => runner.close());
+    const response = await runner.run({
+      cwd: "/tmp",
+      prompt: "work",
+      threadId: rejectCapability === "thread/resume" ? "saved" : undefined,
+    });
+    assert.equal(response.outcome, "failed");
+    assert.equal(response.capabilityFailure, rejectCapability);
+  }
+});
