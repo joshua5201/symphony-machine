@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { setTimeout as sleep } from "node:timers/promises";
 import { executableOnPath, updateAgents } from "./upgrade-agents.js";
+import { loadAgentCommands } from "./config.js";
 import type { Request, Host } from "./upgrade.js";
 
 export type Phase = "check" | "stop" | "apply" | "verify" | "start" | "online";
@@ -153,16 +154,24 @@ function owned(h: Host, s: Status) {
     "wrong runtime, tmux pane, config or role",
   );
 }
-function checkTools(h: Host, original: boolean) {
+const verified: Status["installations"] = {};
+function checkTools(h: Host, runtime?: Status) {
+  if (!h.agents.length) return;
+  const restart = loadAgentCommands(h.config);
   for (const agent of h.agents) {
     const selected = executableOnPath(agent);
     requireState(
       selected &&
         selected === executableOnPath(initial.commands[agent]) &&
-        (!original || selected === initial.installations[agent]),
+        selected === executableOnPath(restart[agent]) &&
+        (!runtime ||
+          (selected === runtime.installations[agent] &&
+            selected === executableOnPath(runtime.commands[agent]))) &&
+        (!verified[agent] || selected === verified[agent]),
       agent +
-        " update skipped: check runner command and inventory PATH for a matching installation",
+        " installation mismatch: check active and restart commands and inventory PATH",
     );
+    if (!runtime) verified[agent] = selected;
   }
 }
 let initial: Status;
@@ -194,7 +203,7 @@ async function phase(r: Request): Promise<Report> {
         initial.held === false,
         "previous upgrade recovery still pending",
       );
-      if (r.agents) checkTools(h, true);
+      if (r.agents) checkTools(h, initial);
       requireState(
         /^[0-9a-f]{40}$/.test(initial.revision),
         "unknown running revision",
@@ -221,6 +230,7 @@ async function phase(r: Request): Promise<Report> {
       clean(r);
       requireState(head() === base, "checkout changed");
       owned(h, initial);
+      if (r.agents) checkTools(h, initial);
       const marker = join(h.control, "drained-" + initial.pid);
       requireState(!existsSync(marker), "stale drain marker");
       const result = await control(h, {
@@ -266,13 +276,13 @@ async function phase(r: Request): Promise<Report> {
       )
         exec("npm", "ci");
       if (!r.agents || !h.agents.length) return {};
-      checkTools(h, true);
+      checkTools(h, initial);
       const result = updateAgents([...new Set(h.agents)]);
       if (!result.usable)
         throw Error(
           result.messages.join(", ") + " — repair required CLI before restart",
         );
-      checkTools(h, false);
+      checkTools(h);
       return result;
     }
     case "verify":
@@ -284,6 +294,7 @@ async function phase(r: Request): Promise<Report> {
       return { messages: [target] };
     case "start": {
       clean(r);
+      if (r.agents) checkTools(h);
       const p = pane(h);
       requireState(
         head() === target && p.dead && p.id === initial.pane,
@@ -324,6 +335,7 @@ async function phase(r: Request): Promise<Report> {
           s.revision === target && s.slug === initial.slug,
           "unexpected runtime revision or slug",
         );
+        if (r.agents) checkTools(h, s);
         requireState(s.held === !h.ssh, "unexpected dispatch hold");
         if (r.phase === "start") return { messages: ["ready " + s.revision] };
         requireState(

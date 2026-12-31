@@ -95,8 +95,8 @@ async function fleet(t: TestContext, alternateAgy = false) {
   git(root, "init", "--bare", "--initial-branch=main", bare);
   git(root, "init", "--initial-branch=main", seed);
   mkdirSync(join(seed, "src"));
-  for (const name of readdirSync(join(project, "src")).filter((name) =>
-    /^upgrade.*\.ts$/.test(name),
+  for (const name of readdirSync(join(project, "src")).filter(
+    (name) => name === "config.ts" || /^upgrade.*\.ts$/.test(name),
   )) {
     copyFileSync(join(project, "src", name), join(seed, "src", name));
   }
@@ -122,7 +122,7 @@ async function fleet(t: TestContext, alternateAgy = false) {
       JSON.stringify({
         shared: root,
         paused: name === "master",
-        agy: alternateAgy ? other : join(bin, "agy"),
+        antigravity: { command: alternateAgy ? other : join(bin, "agy") },
       }),
       { mode: 0o600 },
     );
@@ -426,7 +426,7 @@ test("cron tool-only update leaves the fleet stopped if a required tool cannot l
 
 test("a different configured CLI fails preflight before touching either installation", async (t) => {
   const f = await fleet(t, true);
-  expectResult(await f.run("--agents"), 1, /agy.*skipped.*PATH/i);
+  expectResult(await f.run("--agents"), 1, /agy.*mismatch.*PATH/i);
   assert.deepEqual(f.signals(), []);
   assert.ok(!f.events().some((event) => event.endsWith("updater")));
 });
@@ -441,4 +441,26 @@ test("a running worker that fails to reconnect leaves the restarted master holdi
   assert.equal(f.pane("worker").dead, false);
   assert.ok(f.events().includes("master ready " + head + " paused"));
   assert.ok(!f.events().includes("master dispatch enabled " + head));
+});
+
+test("a pending worker YAML command change blocks the update before shutdown", async (t) => {
+  const f = await fleet(t);
+  const file = f.worker.config;
+  const settings = JSON.parse(readFileSync(file, "utf8"));
+  settings.antigravity.command = f.file("other agy");
+  writeFileSync(file, JSON.stringify(settings));
+  expectResult(await f.run("--agents"), 1, /agy.*mismatch/i);
+  assert.deepEqual(f.signals(), []);
+  assert.ok(!f.events().some((event) => event.endsWith("updater")));
+});
+
+test("a restarted worker using a different CLI prevents dispatch recovery", async (t) => {
+  const f = await fleet(t);
+  f.set("switch-on-start");
+  expectResult(
+    await f.run("--agents"),
+    1,
+    /test-worker start failed.*agy.*mismatch/i,
+  );
+  assert.equal(f.pane("master").dead, true);
 });

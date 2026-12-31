@@ -12,7 +12,9 @@ import { startUpgradeRuntime } from "./upgrade-runtime.js";
 
 const role = process.argv[2];
 const config = process.argv[4];
-const { shared, paused, agy } = JSON.parse(readFileSync(config, "utf8"));
+const { shared, paused, antigravity } = JSON.parse(
+  readFileSync(config, "utf8"),
+);
 const worker = role === "worker";
 const name = worker ? "worker" : "master";
 const events = join(shared, "events");
@@ -32,7 +34,13 @@ process.on("SIGINT", () => {
 });
 
 const upgrade = await startUpgradeRuntime({
-  commands: { codex: "codex", agy },
+  commands: {
+    codex: "codex",
+    agy:
+      worker && existsSync(join(shared, "switch-on-start"))
+        ? join(shared, "other agy")
+        : antigravity.command,
+  },
   role,
   config,
   slug: worker ? "test-worker" : "",

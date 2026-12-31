@@ -192,6 +192,21 @@ function readConfigFile(file: string) {
     throw new Error(`Invalid YAML in ${file}`);
   }
 }
+// Reuse both runners' defaults when checking which installations a restart
+// would select. Never include validation inputs in the SSH response.
+export function loadAgentCommands(file: string) {
+  try {
+    const settings = schema
+      .pick({ codex: true, antigravity: true })
+      .parse(readConfigFile(file));
+    return {
+      codex: settings.codex.command,
+      agy: settings.antigravity?.command ?? "agy",
+    };
+  } catch {
+    throw Error("Cannot verify configured CLI commands for restart");
+  }
+}
 export function loadConfig(file: string): Config {
   const c = schema.parse(readConfigFile(file));
   const base = dirname(resolve(file));
