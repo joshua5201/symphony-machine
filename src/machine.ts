@@ -834,6 +834,9 @@ export class Machine {
     this.stopping = true;
     if (force) for (const a of this.active.values()) a.abort.abort();
   }
+  get busy(): boolean {
+    return this.active.size > 0 || this.flushing !== undefined;
+  }
   setPaused(repo: string, paused: boolean, maintenanceOnly = false) {
     if (repo !== "all" && !this.config.repositories.some((r) => r.id === repo))
       throw new Error(`Unknown repository ${repo}`);

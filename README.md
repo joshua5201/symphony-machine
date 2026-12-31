@@ -129,3 +129,7 @@ Treat these files as trusted instructions. Keep the existing `{{name}}` placehol
 - [Linear interface contract](agents/workflows/LINEAR-CONTRACT.md): ticket states, dependencies, labels, and handoffs.
 - Entry skills: [intake](agents/skills/symphony-intake/SKILL.md) prepares requirements; [execute](agents/skills/symphony-execute/SKILL.md) carries out an approved ticket. They activate only when explicitly invoked or dispatched by the runner.
 - [Development checks](docs/operations.md#development).
+
+## Optional upgrades
+
+After [setting up managed tmux panes](docs/operations.md#manual-and-scheduled-upgrades), run `npm run upgrade -- --config ~/.config/symphony/upgrade.json` on the master. Add `--agents` to update only the selected CLIs or `--all` for a single maintenance window covering both. Add `--cron` to skip busy periods. Ordinary foreground sessions remain unmanaged.

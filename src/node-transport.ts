@@ -204,6 +204,7 @@ export class NodeTransport {
       installation: string;
       draining: boolean;
       antigravity: boolean;
+      reports: number;
     }
   >();
   private closed = false;
@@ -274,6 +275,30 @@ export class NodeTransport {
       online: this.connected(id) && !seen?.draining,
       lastSeenAt: seen?.at,
     };
+  }
+
+  hasPendingCommands(): boolean {
+    return (
+      !this.closed &&
+      Boolean(
+        this.db
+          .prepare(
+            "SELECT 1 FROM node_commands WHERE payload IS NOT NULL LIMIT 1",
+          )
+          .get(),
+      )
+    );
+  }
+
+  get awaitingReceipts(): boolean {
+    return [...this.lastSeen.values()].some((node) => node.reports > 0);
+  }
+
+  async waitForReceipts(): Promise<void> {
+    // A later empty poll confirms the worker received the acknowledgement and
+    // removed the result from its own journal before the master goes offline.
+    const deadline = Date.now() + (this.options.offlineAfterMs ?? 10_000);
+    while (this.awaitingReceipts && Date.now() < deadline) await sleep(100);
   }
 
   private connected(id: string): boolean {
@@ -598,6 +623,7 @@ export class NodeTransport {
       installation: body.installationId,
       draining: body.draining,
       antigravity: body.antigravity,
+      reports: body.reports.length,
     });
     this.respond(response, 200, reply);
   }
