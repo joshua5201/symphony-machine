@@ -310,6 +310,7 @@ class SwarmEvidence {
   private readonly postedAssignments = new Set<string>();
   private readonly board = new Map<number, { agent: string; text: string }>();
   private boardHead = 0;
+  private assignmentUnconfirmed = false;
   private roster?: Record<string, unknown>[];
   private rosterRequired = false;
 
@@ -328,6 +329,22 @@ class SwarmEvidence {
   ) {
     if (state !== "DONE" && state !== "ERROR") return;
     const params = object(tool.parameters);
+    if (state === "ERROR") {
+      // Never use an error payload as evidence. A failed mutation may have
+      // taken effect. Recheck membership and any uncertain assignment.
+      const assignment =
+        name === "post_message" && swarmAssignment.test(string(params.text));
+      if (assignment) this.assignmentUnconfirmed = true;
+      if (
+        (name === "swarm" &&
+          ["add", "kill", "model"].includes(string(params.action))) ||
+        assignment
+      ) {
+        this.roster = undefined;
+        this.rosterRequired = true;
+      }
+      return;
+    }
     const output = jsonObject(tool.output);
     if (name === "swarm" && params.action === "add") {
       this.roster = undefined;
@@ -338,7 +355,6 @@ class SwarmEvidence {
         (typeof params.n === "number" && params.n > 1);
       const workerId = string(output.conversation_id);
       if (
-        state === "ERROR" ||
         !identifier.test(worker) ||
         !this.model ||
         params.model !== this.model ||
@@ -371,8 +387,15 @@ class SwarmEvidence {
       this.rosterRequired = true;
     } else if (name === "read_board" && Array.isArray(output.messages)) {
       this.rosterRequired = true;
-      if (typeof output.head === "number")
+      if (typeof output.head === "number") {
+        if (
+          params.channel === "*" &&
+          Number.isSafeInteger(output.head) &&
+          output.head >= this.boardHead
+        )
+          this.assignmentUnconfirmed = false;
         this.boardHead = Math.max(this.boardHead, output.head);
+      }
       for (const message of output.messages.map(object)) {
         const seq = message.seq;
         if (typeof seq === "number" && Number.isSafeInteger(seq))
@@ -432,7 +455,8 @@ class SwarmEvidence {
     }
     // All channels share the same sequence. A later page alone can hide
     // unfinished assignments even if every worker's latest post is visible.
-    if (this.boardHead > this.board.size) return false;
+    if (this.assignmentUnconfirmed || this.boardHead > this.board.size)
+      return false;
     const assignments = new Map<
       string,
       { from: string; worker: string; seq: number; done: boolean }
@@ -855,34 +879,31 @@ export class AntigravityRunner {
     let initialized = false;
     let terminal: Record<string, unknown> | undefined;
     let protocolError: string | undefined;
-    let permissionDenied = false;
-    let approvalDenied = false;
-    let authenticationRequired = false;
-    let conversationMissing = false;
-    let transient = false;
-    let invalidModel = false;
+    // Use stderr only as a fallback for a failed CLI without a terminal
+    // explanation. Tool responses are untrusted and never classify the turn.
     let autoUnavailable = false;
-    const diagnose = (diagnostic: string) => {
-      authenticationRequired ||= authFailure.test(diagnostic);
-      conversationMissing ||= missingConversation.test(diagnostic);
-      transient ||= transientFailure.test(diagnostic);
-      permissionDenied ||= deniedAction.test(diagnostic);
-      invalidModel ||= invalidModelDiagnostic.test(diagnostic);
-      autoUnavailable ||= autoUnavailableDiagnostic.test(diagnostic);
+    const confirmationDenied =
+      /\b(?:soft-denying tool confirmation|tool (?:was )?auto-denied)\b/i;
+    const classify = (message: string) => {
+      if (authFailure.test(message)) return "auth";
+      if (missingConversation.test(message)) return "missing-thread";
+      if (invalidModelDiagnostic.test(message)) return "invalid-model";
+      if (transientFailure.test(message)) return "transient";
+      if (confirmationDenied.test(message)) return "approval";
+      if (deniedAction.test(message)) return "permission";
     };
+    let stderrFailure: ReturnType<typeof classify>;
     const rejectStream = (error: string) => {
       protocolError ??= error;
       stop();
     };
 
-    // File-system and subprocess errors also say "permission denied".
-    // Only CLI confirmation diagnostics and structured denials justify retry.
-    const confirmationDenied =
-      /\b(?:soft-denying tool confirmation|tool (?:was )?auto-denied)\b/i;
     stderr.on("line", (line) => {
-      approvalDenied ||= confirmationDenied.test(line);
-      diagnose(line);
-      if (autoUnavailable) stop();
+      stderrFailure = classify(line) ?? stderrFailure;
+      if (autoUnavailableDiagnostic.test(line)) {
+        autoUnavailable = true;
+        stop();
+      }
     });
     lines.on("line", (line) => {
       if (!line.trim() || protocolError) return;
@@ -943,13 +964,11 @@ export class AntigravityRunner {
         if (initialized) swarm?.observe(name, step.state, tool, threadId);
         if (step.state !== "ERROR") return;
         const output = string(tool.output) || string(step.error);
-        if (deniedAction.test(output)) permissionDenied = true;
         if (
           name.startsWith(`mcp_${this.linearServer}_`) ||
           (name === "call_mcp_tool" &&
             object(tool.parameters).ServerName === this.linearServer)
         ) {
-          diagnose(output);
           const operation = linearOperation(
             name === "call_mcp_tool"
               ? string(object(tool.parameters).ToolName)
@@ -970,8 +989,6 @@ export class AntigravityRunner {
           return;
         }
         terminal = object(event.result);
-        approvalDenied ||= confirmationDenied.test(string(terminal.error));
-        diagnose(string(terminal.error));
       }
     });
     input.signal?.addEventListener("abort", stop, { once: true });
@@ -986,65 +1003,12 @@ export class AntigravityRunner {
     try {
       const { code, signal } = await completion;
       if (input.signal?.aborted) return interrupted();
-      if (authenticationRequired)
-        return failureResult(
-          "Antigravity authentication required. Check agy sign-in and the configured Linear MCP connection.",
-          "auth",
-        );
-      if (input.threadId && conversationMissing)
-        return failureResult(
-          "The saved Antigravity conversation is missing",
-          "missing-thread",
-        );
       if (protocolError) return failureResult(protocolError);
       if (autoUnavailable) return failureResult(autoUnavailableError);
-      // Headless agy may report SUCCESS alongside denied_actions. A plain
-      // WAITING status alone can be a question for the owner.
-      approvalDenied ||=
-        Array.isArray(terminal?.denied_actions) &&
-        terminal.denied_actions.length > 0;
-      // A failed Linear write may coexist with a valid terminal escalation.
-      // Only relay the blocker. Never treat this as successful delivery.
-      if (
-        (approvalDenied || permissionDenied || linearFailure) &&
-        swarmEnabled &&
-        textOutput &&
-        initialized &&
-        code === 0 &&
-        terminal?.status === "SUCCESS" &&
-        terminal.conversation_id === threadId &&
-        !["error", "interrupted", "print_timeout"].includes(
-          string(terminal.finished_reason),
-        ) &&
-        !invalidModel
-      ) {
-        const question = blockedQuestion(redact(string(terminal.response)));
-        if (question)
-          return {
-            threadId,
-            outcome: "blocked",
-            text: "SYMPHONY_BLOCKED_HUMAN " + question,
-          };
-      }
-      if (
-        approvalDenied ||
-        terminal?.status === "WAITING" ||
-        (!reviewing && permissionDenied)
-      )
-        return failureResult(
-          "An Antigravity action requires permission or input. Check the host's agy tool permissions.",
-          reviewing && approvalDenied ? "permission" : undefined,
-          "blocked",
-        );
-      if (permissionDenied)
-        return failureResult(
-          "An Antigravity operation failed with a permission error",
-        );
       if (spawnFailed)
         return failureResult(
           "Could not start the configured Antigravity CLI or access its working directory",
         );
-      if (invalidModel) return failureResult(invalidModelError);
       if (
         signal === "SIGINT" ||
         terminal?.status === "INTERRUPTED" ||
@@ -1056,43 +1020,83 @@ export class AntigravityRunner {
           undefined,
           "interrupted",
         );
-      if (
-        transient &&
-        (linearFailure ||
-          code !== 0 ||
-          terminal?.status !== "SUCCESS" ||
-          terminal.finished_reason === "error")
-      )
-        return failureResult(
-          "Antigravity encountered a temporary service or connection failure",
-          "transient",
-        );
-      if (linearFailure)
-        return failureResult(
-          "An official Linear MCP tool call failed during the Antigravity run",
-        );
+
+      const terminalError = string(terminal?.error).trim();
       if (
         code !== 0 ||
         terminal?.status !== "SUCCESS" ||
         terminal.finished_reason === "error" ||
-        terminal.finished_reason === "print_timeout"
-      )
+        terminal.finished_reason === "print_timeout" ||
+        terminalError
+      ) {
+        const cause = terminalError
+          ? classify(terminalError)
+          : terminal
+            ? undefined
+            : stderrFailure;
+        if (cause === "auth")
+          return failureResult(
+            "Antigravity authentication required. Check agy sign-in and the configured Linear MCP connection.",
+            "auth",
+          );
+        if (input.threadId && cause === "missing-thread")
+          return failureResult(
+            "The saved Antigravity conversation is missing",
+            "missing-thread",
+          );
+        if (cause === "invalid-model") return failureResult(invalidModelError);
+        if (cause === "transient")
+          return failureResult(
+            "Antigravity encountered a temporary service or connection failure",
+            "transient",
+          );
+        // denied_actions is a history, not a terminal decision. Only use it
+        // to recover a failed handoff. WAITING can be a new owner question.
+        const approvalDenied =
+          cause === "approval" ||
+          (!terminalError &&
+            terminal?.status !== "WAITING" &&
+            Array.isArray(terminal?.denied_actions) &&
+            terminal.denied_actions.length > 0);
+        if (
+          approvalDenied ||
+          terminal?.status === "WAITING" ||
+          (!reviewing && cause === "permission")
+        )
+          return failureResult(
+            "An Antigravity action requires permission or input. Check the host's agy tool permissions.",
+            reviewing && approvalDenied ? "permission" : undefined,
+            "blocked",
+          );
+        if (cause === "permission")
+          return failureResult(
+            "An Antigravity operation failed with a permission error",
+          );
         return failureResult(
           `Antigravity did not complete successfully (process ${signal ?? code})`,
         );
+      }
       if (!initialized || terminal.conversation_id !== threadId)
         return failureResult(
           "Antigravity did not return a result for the current conversation",
         );
+      const response = textOutput ? redact(string(terminal.response)) : "";
+      // An escalation is never delivery and may precede worker verification.
+      const question = swarmEnabled && blockedQuestion(response);
+      if (question)
+        return {
+          threadId,
+          outcome: "blocked",
+          text: "SYMPHONY_BLOCKED_HUMAN " + question,
+        };
       if (swarm && !swarm.verified())
         return failureResult(unverifiedImplementationError);
 
-      if (textOutput) {
-        const response = string(terminal.response);
+      const diagnostics = linearFailure ? { linearFailure } : {};
+      if (textOutput)
         return response.trim()
-          ? { threadId, outcome: "completed", text: redact(response) }
+          ? { threadId, outcome: "completed", text: response, ...diagnostics }
           : failureResult("Antigravity completed without a final message");
-      }
       try {
         const value = object(terminal.structured_output);
         const humanDecision = reviewing && value.decision === "blocked_human";
@@ -1106,6 +1110,7 @@ export class AntigravityRunner {
         return {
           threadId,
           outcome: "completed",
+          ...diagnostics,
           result: {
             ...result,
             summary: redact(result.summary),

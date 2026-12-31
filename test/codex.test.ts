@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { CodexRunner } from "../src/codex.js";
+import { CodexRunner, codexHumanInputError } from "../src/codex.js";
 
 // A real child with the documented newline-delimited app-server protocol. It
 // exercises process I/O and cancellation without inference or credential access.
@@ -9,12 +9,22 @@ const server = String.raw`
   const config = JSON.parse(process.argv[1]);
   let next = 1;
   let experimentalApi = false;
+  let approvalTurn;
+  let earlyApprovalStart;
   const turns = new Map();
   const send = value => process.stdout.write(JSON.stringify(value) + '\n');
   const result = (message, value) => send({ id: message.id, result: value });
   const event = (method, params) => send({ method, params });
+  const turnResponse = (message, turnId) => result(message, { turn: { id: turnId, status: 'inProgress', items: [] } });
   const value = (summary) => JSON.stringify({ decision: 'review', summary, handoff: null, prNumber: 7, issueIds: ['M-1'] });
   const done = (threadId, turnId, status = 'completed', text = value(threadId)) => {
+    if (config.failedItems) {
+      for (const type of ['commandExecution', 'fileChange', 'mcpToolCall']) {
+        event('item/completed', { threadId, turnId, item: { id: type, type, status: 'failed' } });
+      }
+      event('error', { threadId, turnId, willRetry: true, error: { message: 'Upstream did not respond', codexErrorInfo: { httpConnectionFailed: { httpStatusCode: 503 } } } });
+      event('error', { threadId, turnId, willRetry: false, error: { message: 'HTTP 401', codexErrorInfo: 'unauthorized' } });
+    }
     event('item/completed', { threadId, turnId, item: { id: 'commentary', type: 'agentMessage', text: 'Working...', phase: 'commentary' } });
     event('item/agentMessage/delta', { threadId, turnId, itemId: 'final', delta: text.slice(0, 12) });
     event('item/agentMessage/delta', { threadId, turnId, itemId: 'final', delta: text.slice(12) });
@@ -44,19 +54,29 @@ const server = String.raw`
       const threadId = message.params.threadId;
       const turnId = 'turn-' + threadId;
       turns.set(threadId, turnId);
-      // Events can arrive before the response to turn/start.
-      event('turn/started', { threadId, turn: { id: turnId, status: 'inProgress' } });
-      result(message, { turn: { id: turnId, status: 'inProgress', items: [] } });
+      const requestApproval = config.approval && !message.params.input[0].text.includes('safe');
+      if (requestApproval && config.approvalBeforeStart) {
+        earlyApprovalStart = message;
+      } else {
+        // Events can arrive before the response to turn/start.
+        event('turn/started', { threadId, turn: { id: turnId, status: 'inProgress' } });
+        turnResponse(message, turnId);
+      }
       if (config.elicit) {
         if (turns.size === 2) send({id: 'elicit', method:'mcpServer/elicitation/request',
           params: config.elicit === 'scoped' ? {threadId,turnId} : {}});
       } else if (config.crash) process.exit(3);
-      else if (config.approval && !message.params.input[0].text.includes('safe')) {
-        send({ id: 'approval-1', method: config.approval, params: { threadId, turnId, itemId: 'exec', reason: 'Needs permission' } });
+      else if (requestApproval) {
+        approvalTurn = [threadId, turnId];
+        const params = config.unscoped ? {} : { threadId, turnId, itemId: 'exec' };
+        send({ id: 'approval-1', method: config.approval, params: { ...params, reason: 'private diagnostic', ...config.approvalParams } });
       } else if (!config.wait) {
         if (config.earlyCompletion) done(threadId, turnId);
         else setTimeout(() => done(threadId, turnId, config.status || 'completed', config.text ?? (config.invalid ? '{"decision":"oops"}' : value(threadId))), threadId === 'thread-1' ? 15 : 1);
       }
+    } else if (message.id === 'approval-1') {
+      if (earlyApprovalStart) turnResponse(earlyApprovalStart, approvalTurn[1]);
+      if (!config.waitAfterApproval) done(...approvalTurn, config.approvalOutcome);
     } else if (message.id === 'elicit') {
       for (const [id, turn] of turns) {
         if (config.failedItem && id === 'thread-2') {
@@ -268,41 +288,131 @@ test("accepts prose for text runs while keeping default structured output valida
   assert.ok(params(structured.threadId).outputSchema);
 });
 
-test("cancels approval requests, reports blocked, and leaves another thread running", async (t) => {
-  const { runner, requests } = setup({
-    approval: "item/commandExecution/requestApproval",
-  });
-  t.after(() => runner.close());
-  const [blocked, safe] = await Promise.all([
-    runner.run({ cwd: "/tmp", prompt: "change" }),
-    runner.run({ cwd: "/tmp", prompt: "safe" }),
-  ]);
-  assert.equal(blocked.outcome, "blocked");
-  assert.match(blocked.error!, /requestApproval.*Needs permission/);
-  assert.equal(safe.outcome, "completed");
-  const reply = requests().find((call) => call.id === "approval-1")!;
-  assert.deepEqual(reply.result, { decision: "cancel" });
-  assert.ok(requests().some((call) => call.method === "turn/interrupt"));
-  assert.equal(
-    requests().filter((call) => call.method === "thread/unsubscribe").length,
-    2,
-  );
-});
+test(
+  "declines unattended tool approvals and lets the agent recover",
+  { timeout: 10_000 },
+  async (t) => {
+    for (const [approval, result] of [
+      ["item/commandExecution/requestApproval", { decision: "decline" }],
+      ["item/fileChange/requestApproval", { decision: "decline" }],
+      ["item/permissions/requestApproval", { permissions: {}, scope: "turn" }],
+      ["item/tool/requestUserInput", { answers: {} }],
+    ] as const) {
+      const { runner, requests } = setup({
+        approval,
+        approvalParams: {
+          isBlocking: true,
+          questions: [{ id: "mcp_tool_call_approval_exec" }],
+        },
+      });
+      t.after(() => runner.close());
+      const [recovered, safe] = await Promise.all([
+        runner.run({ cwd: "/tmp", prompt: "change" }),
+        runner.run({ cwd: "/tmp", prompt: "safe" }),
+      ]);
+      assert.equal(recovered.outcome, "completed");
+      assert.equal(recovered.result?.decision, "review");
+      assert.equal(recovered.error, undefined);
+      assert.equal(safe.outcome, "completed");
+      assert.deepEqual(
+        requests().find((call) => call.id === "approval-1")?.result,
+        result,
+      );
+      assert.ok(!requests().some((call) => call.method === "turn/interrupt"));
+    }
+  },
+);
 
-test("does not grant permission requests", async (t) => {
-  const { runner, requests } = setup({
-    approval: "item/permissions/requestApproval",
-  });
-  t.after(() => runner.close());
-  assert.equal(
-    (await runner.run({ cwd: "/tmp", prompt: "permissions" })).outcome,
-    "blocked",
-  );
-  assert.deepEqual(
-    requests().find((call) => call.id === "approval-1")!.result,
-    { permissions: {}, scope: "turn" },
-  );
-});
+test(
+  "interrupts only the active turn with a genuine blocking question",
+  { timeout: 10_000 },
+  async (t) => {
+    const { runner, requests } = setup({
+      approval: "item/tool/requestUserInput",
+      approvalBeforeStart: true,
+      approvalParams: {
+        isBlocking: true,
+        questions: [{ id: "scope", question: "private question" }],
+      },
+      waitAfterApproval: true,
+    });
+    t.after(() => runner.close());
+    const [blocked, safe] = await Promise.all([
+      runner.run({ cwd: "/tmp", prompt: "change" }),
+      runner.run({ cwd: "/tmp", prompt: "safe" }),
+    ]);
+    assert.equal(blocked.outcome, "blocked");
+    assert.equal(blocked.error, codexHumanInputError);
+    assert.doesNotMatch(blocked.error!, /private/);
+    assert.equal(safe.outcome, "completed");
+    assert.deepEqual(
+      requests().find((call) => call.id === "approval-1")?.result,
+      { answers: {} },
+    );
+    assert.deepEqual(
+      requests()
+        .filter((call) => call.method === "turn/interrupt")
+        .map((call) => call.params),
+      [{ threadId: blocked.threadId, turnId: `turn-${blocked.threadId}` }],
+    );
+  },
+);
+
+test(
+  "unsupported unscoped callbacks do not interrupt active turns",
+  { timeout: 10_000 },
+  async (t) => {
+    const { runner, requests } = setup({
+      approval: "item/tool/call",
+      unscoped: true,
+    });
+    t.after(() => runner.close());
+    const results = await Promise.all([
+      runner.run({ cwd: "/tmp", prompt: "change" }),
+      runner.run({ cwd: "/tmp", prompt: "safe" }),
+    ]);
+    assert.ok(results.every((result) => result.outcome === "completed"));
+    assert.deepEqual(
+      requests().find((call) => call.id === "approval-1")?.error,
+      {
+        code: -32601,
+        message: "Unattended client cannot answer this request",
+      },
+    );
+    assert.ok(!requests().some((call) => call.method === "turn/interrupt"));
+  },
+);
+
+test(
+  "uses the terminal outcome after failed items, authentication notifications, and a declined tool call",
+  { timeout: 10_000 },
+  async (t) => {
+    const complete = setup({ failedItems: true });
+    const failed = setup({
+      approval: "item/commandExecution/requestApproval",
+      approvalOutcome: "failed",
+      turnError: {
+        message: "Service overloaded",
+        codexErrorInfo: "serverOverloaded",
+      },
+    });
+    t.after(() =>
+      Promise.all([complete.runner.close(), failed.runner.close()]),
+    );
+    const [recovered, terminal] = await Promise.all(
+      [complete, failed].map(({ runner }) =>
+        runner.run({ cwd: "/tmp", prompt: "change" }),
+      ),
+    );
+    assert.equal(recovered.outcome, "completed");
+    assert.equal(recovered.failure, undefined);
+    assert.equal(terminal.outcome, "failed");
+    assert.equal(terminal.failure, "transient");
+    assert.ok(
+      !failed.requests().some((call) => call.method === "turn/interrupt"),
+    );
+  },
+);
 
 test("AbortSignal and shutdown interrupt active turns", async (t) => {
   const { runner, requests, events } = setup({

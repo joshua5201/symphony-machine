@@ -3084,6 +3084,42 @@ test("remote Codex capability failure gives a safe node-specific recovery path",
   assert.deepEqual(f.linear.issues.get(task.id)?.labels, []);
 });
 
+test("recovered MCP errors leave delivery tied to the actual review on the current head", async (t) => {
+  for (const posted of [true, false]) {
+    const { f, task } = await retryReviewFixture(t);
+    const run = f.agy.runs[0];
+    if (posted) f.github.reviews.push(postedReview(run.input));
+    run.finish({
+      outcome: "completed",
+      linearFailure: { tool: "GetPullRequestFile", status: 404 },
+      result: { decision: "ready_to_merge", summary: "Reviewed", prNumber: 1 },
+    });
+    await f.machine.drain();
+    assert.equal(
+      f.linear.issues.get(task.id)?.state,
+      posted ? "Ready to merge" : "Blocked",
+    );
+    if (!posted)
+      assert.match(f.linear.comments[0].body, /Missing GitHub COMMENT review/);
+  }
+});
+
+test("a blocking Codex question retains the human handoff", async (t) => {
+  const task = issue(1);
+  const f = await fixture(t, [task]);
+  await f.machine.tick(1000);
+  await until(() => f.codex.runs.length === 1);
+  f.codex.runs[0].finish({
+    outcome: "blocked",
+    error:
+      "Codex requested human input. See the saved session for the question.",
+  });
+  await f.machine.drain();
+  assert.equal(f.linear.issues.get(task.id)?.state, "Blocked");
+  assert.deepEqual(f.linear.issues.get(task.id)?.labels, ["needs-human"]);
+  assert.match(f.linear.comments[0].body, /saved session for the question/);
+});
+
 test("stopped reviews report a safe operation and require checking the posted decision", async (t) => {
   for (const tool of [
     "RetrieveEntities",

@@ -145,10 +145,14 @@ const approvalPolicy = {
   },
 };
 
+export const codexHumanInputError =
+  "Codex requested human input. See the saved session for the question.";
+
 interface ActiveRun {
   threadId: string;
   outputFormat: "text" | "json";
   turnId?: string;
+  pendingHumanInput?: Set<string>;
   messages: Map<string, { text: string; phase?: string }>;
   completion: Promise<RunResult>;
   resolve: (result: RunResult) => void;
@@ -404,9 +408,9 @@ export class CodexRunner {
       const turn = object(response.turn);
       if (typeof turn.id !== "string")
         throw new Error("Codex did not return a turn ID");
-      current.turnId = turn.id;
-      if (current.stop) await this.interrupt(current);
-      else if (turn.status !== "inProgress") this.complete(current, turn);
+      this.associateTurn(current, turn.id);
+      if (turn.status !== "inProgress") this.complete(current, turn);
+      else if (current.stop && !current.settled) await this.interrupt(current);
       return await completion;
     } catch (error) {
       const message = active?.stop?.error ?? errorMessage(error);
@@ -547,7 +551,7 @@ export class CodexRunner {
       if (!run.turnId) {
         if (message.method !== "turn/started" || typeof turnId !== "string")
           return;
-        run.turnId = turnId;
+        this.associateTurn(run, turnId);
       }
       if (run.stop && run.turnId) void this.interrupt(run);
       if (
@@ -563,6 +567,8 @@ export class CodexRunner {
       } else if (message.method === "turn/completed") {
         this.complete(run, turn);
       }
+      // Tool items and error notifications can precede a successful turn.
+      // Only the terminal turn status is used for recovery decisions.
     } else if (typeof message.id === "number") {
       const pending = this.pending.get(message.id);
       if (!pending) return;
@@ -589,6 +595,13 @@ export class CodexRunner {
         ...(typeof item.phase === "string" ? { phase: item.phase } : {}),
       });
     }
+  }
+
+  private associateTurn(run: ActiveRun, turnId: string): void {
+    run.turnId = turnId;
+    if (run.pendingHumanInput?.has(turnId))
+      run.stop ??= { outcome: "blocked", error: codexHumanInputError };
+    run.pendingHumanInput = undefined;
   }
 
   private complete(run: ActiveRun, turn: ObjectValue): void {
@@ -639,48 +652,59 @@ export class CodexRunner {
   }
 
   private serverRequest(message: ObjectValue, run?: ActiveRun): void {
-    const method = String(message.method);
-    const params = object(message.params);
-    const reason = `${method} requires human input${typeof params.reason === "string" ? `: ${params.reason}` : ""}`;
-    // Cancel/deny requests; never synthesize an approval or a human answer.
-    if (
-      method === "item/commandExecution/requestApproval" ||
-      method === "item/fileChange/requestApproval"
-    ) {
-      this.send({ id: message.id, result: { decision: "cancel" } });
-    } else if (method === "item/permissions/requestApproval") {
-      this.send({ id: message.id, result: { permissions: {}, scope: "turn" } });
-    } else if (method === "mcpServer/elicitation/request") {
-      this.send({
-        id: message.id,
-        result: { action: "cancel", content: null, _meta: null },
-      });
-      // The MCP caller handles cancellation. It may still have independent work,
-      // and an unscoped elicitation must never interrupt other turns.
-      return;
-    } else {
-      this.send({
-        id: message.id,
-        error: {
-          code: -32601,
-          message: "Unattended client cannot answer this request",
-        },
-      });
-    }
-    const affected = run
-      ? [run]
-      : typeof params.threadId === "string"
-        ? []
-        : [...this.active.values()];
-    for (const current of affected) {
-      if (
-        current.turnId &&
-        typeof params.turnId === "string" &&
-        current.turnId !== params.turnId
-      )
-        continue;
-      if (typeof params.turnId === "string") current.turnId ??= params.turnId;
-      void this.stop(current, "blocked", reason);
+    const { id, method } = message;
+    switch (method) {
+      case "item/commandExecution/requestApproval":
+      case "item/fileChange/requestApproval":
+        // Codex treats decline as denial of the operation and cancel as abort.
+        this.send({ id, result: { decision: "decline" } });
+        return;
+      case "item/permissions/requestApproval":
+        this.send({ id, result: { permissions: {}, scope: "turn" } });
+        return;
+      case "mcpServer/elicitation/request":
+        this.send({
+          id,
+          result: { action: "cancel", content: null, _meta: null },
+        });
+        return;
+      case "item/tool/requestUserInput": {
+        this.send({ id, result: { answers: {} } });
+        const { turnId, isBlocking, questions } = object(message.params);
+        // Codex also uses this request for connector approvals, with reserved
+        // question IDs. The empty reply declines those calls without a grant.
+        const hasQuestion =
+          Array.isArray(questions) &&
+          questions.some((question) => {
+            const { id } = object(question);
+            return (
+              typeof id === "string" &&
+              !id.startsWith("mcp_tool_call_approval_") &&
+              !id.startsWith("codex-mcp-conversation-grant-")
+            );
+          });
+        if (
+          run &&
+          typeof turnId === "string" &&
+          isBlocking !== false &&
+          hasQuestion
+        ) {
+          if (run.turnId === turnId)
+            void this.stop(run, "blocked", codexHumanInputError);
+          // A request can arrive before turn/start identifies the new turn.
+          else if (!run.turnId)
+            (run.pendingHumanInput ??= new Set()).add(turnId);
+        }
+        return;
+      }
+      default:
+        this.send({
+          id,
+          error: {
+            code: -32601,
+            message: "Unattended client cannot answer this request",
+          },
+        });
     }
   }
 

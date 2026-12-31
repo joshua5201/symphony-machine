@@ -499,6 +499,33 @@ test("a delayed report from the same worker cannot verify a newer assignment", a
   }
 });
 
+test("an uncertain reassignment cannot reuse an earlier completion without checking the board", async (t) => {
+  const failed = toolResult(
+    "post_message",
+    { text: "@parser [symphony-reassign parse] Verify changes" },
+    {},
+  );
+  failed.step_update.state = "ERROR";
+  const roster = status(member("parser", 5));
+  const history = [start, parserBrief, ...progress, parserReport];
+  for (const rechecked of [false, true]) {
+    const events = [add("parser"), roster, board(...history), failed, roster];
+    if (rechecked)
+      events.push(
+        toolResult(
+          "read_board",
+          { channel: "*", since: 5 },
+          { head: 5, messages: [] },
+        ),
+      );
+    const { runner, input } = await fixture(t, { events });
+    assert.equal(
+      (await runner.run({ ...input, ...lead })).outcome,
+      rechecked ? "completed" : "failed",
+    );
+  }
+});
+
 test("preserves an interrupted swarm conversation without accepting unfinished work", async (t) => {
   const { input, runner } = await fixture(t, {
     events: [add("parser")],
@@ -613,9 +640,11 @@ test("requires both process success and a current, validated terminal result", a
   }
 });
 
-test("a successful review result cannot mask a failed Linear read", async (t) => {
+test("a failed Linear read is diagnostic when the review delivers a valid result", async (t) => {
   for (const output of [
     'Could not fetch file "AGENTS.md": Not Found',
+    "HTTP 401 Authentication required",
+    "Invalid arguments: expected types",
     "HTTP 404",
     "HTTP 503",
   ]) {
@@ -639,13 +668,67 @@ test("a successful review result cannot mask a failed Linear read", async (t) =>
       ],
     });
     const response = await runner.run({ ...input, role: "review" });
-    assert.equal(response.outcome, "failed");
-    assert.equal(response.result, undefined);
+    assert.equal(response.outcome, "completed");
+    assert.equal(response.result?.decision, "ready_to_merge");
+    assert.equal(response.failure, undefined);
     assert.equal(response.linearFailure?.tool, "GetPullRequestFile");
-    if (output === "HTTP 503") {
-      assert.equal(response.failure, "transient");
-      assert.equal(response.linearFailure.status, 503);
-    }
+    if (output === "HTTP 503") assert.equal(response.linearFailure.status, 503);
+  }
+});
+
+test("tool diagnostics cannot trigger fallback detection or override terminal errors", async (t) => {
+  const events = [
+    {
+      event: "step_update",
+      step_update: {
+        step_type: "tool",
+        state: "ERROR",
+        tool_name: "mcp_official-linear_DescribeEntityTypes",
+        tool_info: {
+          output: "HTTP 401 invalid model selection. Auto mode unavailable",
+        },
+      },
+    },
+    toolResult(
+      "mcp_official-linear_DescribeEntityTypes",
+      { types: ["Issue"] },
+      {},
+    ),
+  ];
+  for (const [result, expected] of [
+    [{ response: "SYMPHONY_REQUEST_REVIEW" }, "completed"],
+    [{ status: "ERROR", error: "HTTP 503" }, "transient"],
+    [{ status: "ERROR", error: "Authentication required" }, "auth"],
+    [{ status: "INTERRUPTED" }, "interrupted"],
+    [{ finished_reason: "print_timeout" }, "failed"],
+  ] as const) {
+    const { runner, input } = await fixture(t, {
+      events,
+      result,
+      stderr: "unknown model",
+    });
+    const response = await runner.run({
+      ...input,
+      ...lead,
+      outputFormat: "text",
+    });
+    assert.equal(response.failure ?? response.outcome, expected);
+    if (expected === "completed")
+      assert.equal(response.text, "SYMPHONY_REQUEST_REVIEW");
+  }
+});
+
+test("failed swarm creation needs a fresh roster, not a successful retry of the same operation", async (t) => {
+  const failed = add("parser");
+  failed.step_update.state = "ERROR";
+  for (const [events, expected] of [
+    [[failed], "failed"],
+    [[failed, status()], "completed"],
+    [[failed, status(member("parser", 5))], "failed"],
+  ] as const) {
+    const { runner, input } = await fixture(t, { events: [...events] });
+    const result = await runner.run({ ...input, ...lead });
+    assert.equal(result.outcome, expected);
   }
 });
 
@@ -681,7 +764,7 @@ test("Lead preserves only a terminal blocker after a failed Linear write or tool
     assert.equal(result.text, marker);
   }
   for (const result of [
-    { response: marker + "\nSYMPHONY_REQUEST_REVIEW" },
+    { response: "" },
     { response: marker, conversation_id: "other" },
     { response: marker, finished_reason: "print_timeout" },
   ]) {
@@ -699,7 +782,7 @@ test("Lead preserves only a terminal blocker after a failed Linear write or tool
   }
 });
 
-test("blocks on denied actions even if agy reports success and returns a result", async (t) => {
+test("intermediate denials do not veto valid results or disclose details", async (t) => {
   for (const options of [
     {
       result: {
@@ -729,8 +812,8 @@ test("blocks on denied actions even if agy reports success and returns a result"
   ]) {
     const { input, runner } = await fixture(t, options);
     const response = await runner.run(input);
-    assert.equal(response.outcome, "blocked");
-    assert.equal(response.result, undefined);
+    assert.equal(response.outcome, "completed");
+    assert.equal(response.result?.decision, "ready_to_merge");
     assert.doesNotMatch(JSON.stringify(response), /fake-token/);
   }
 });
@@ -859,11 +942,11 @@ test("a human decision from a read-only reviewer reaches the coordinator", async
   assert.equal(response.result?.humanDecision, true);
 });
 
-test("review denial is distinct from a waiting human question, even on agy success", async (t) => {
+test("terminal review denial is distinct from a waiting human question", async (t) => {
   for (const [result, expected] of [
     [
       {
-        status: "SUCCESS",
+        status: "ERROR",
         denied_actions: [{ action: "command", display_name: "Bash" }],
       },
       "permission",
@@ -874,7 +957,7 @@ test("review denial is distinct from a waiting human question, even on agy succe
         status: "WAITING",
         denied_actions: [{ action: "mcp", display_name: "CallMcpTool" }],
       },
-      "permission",
+      undefined,
     ],
   ] as const) {
     const { runner, input } = await fixture(t, { result });
@@ -934,6 +1017,7 @@ test("review retries distinguish CLI confirmation diagnostics from file errors",
 test("Linear failures retain only recognized tool names and HTTP status", async (t) => {
   for (const tool of ["PostComment", "get_issue", "get_issue_fake-secret"]) {
     const { input, runner } = await fixture(t, {
+      result: { status: "ERROR" },
       events: [
         {
           event: "step_update",

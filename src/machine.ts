@@ -18,7 +18,12 @@ import {
   type AntigravityRunner,
   transientFailure,
 } from "./antigravity.js";
-import { CodexRunner, type RunInput, type RunResult } from "./codex.js";
+import {
+  codexHumanInputError,
+  CodexRunner,
+  type RunInput,
+  type RunResult,
+} from "./codex.js";
 import type { LinearClient, LinearIssue } from "./linear.js";
 import { Store, type AuthHold, type Job } from "./store.js";
 import { newSessionLabel, SharedAuthError } from "./recovery.js";
@@ -108,7 +113,9 @@ class NodeAuthError extends Error {
 // Never forward raw CLI errors, tool arguments or server-provided reasons to Linear.
 function failureDetail(response: RunResult): string | undefined {
   const known = antigravityFailureDetail(response.error);
-  if (known && !response.linearFailure) return known;
+  if (known) return known;
+  if (response.outcome === "blocked" && response.error === codexHumanInputError)
+    return codexHumanInputError;
   if (response.linearFailure) {
     const { tool, status } = response.linearFailure;
     const operation = linearOperation(tool);
@@ -1325,7 +1332,10 @@ export class Machine {
     const queue = review ? r.states.review : r.states.todo;
     const node = this.jobNode(r, j.role, j);
     const kind = failure?.kind;
-    const needsHuman = !!question || kind === "permission";
+    const needsHuman =
+      !!question ||
+      kind === "permission" ||
+      failure?.detail === codexHumanInputError;
     let reason = question ?? failure?.detail;
     if (kind === "missing-thread")
       reason = `The saved ${provider} session could not be loaded. Add \`${newSessionLabel}\` to start a fresh session.`;
