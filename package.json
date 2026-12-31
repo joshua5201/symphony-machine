@@ -12,7 +12,8 @@
     "start": "node --import tsx src/cli.ts",
     "build": "tsc",
     "check": "tsc --noEmit",
-    "test": "node --import tsx --test test/*.test.ts"
+    "test": "node --import tsx --test test/*.test.ts",
+    "upgrade": "node --import tsx src/upgrade.ts"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.0.0",

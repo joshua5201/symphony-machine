@@ -13,6 +13,7 @@ jobs:
         with:
           node-version: "24"
           cache: npm
+      - run: command -v tmux || (sudo apt-get update && sudo apt-get install -y tmux)
       - run: npm ci
       - run: npm run check
       - run: npm test

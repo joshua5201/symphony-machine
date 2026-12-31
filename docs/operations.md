@@ -240,3 +240,69 @@ The master owns Linear polling, dispatch, merge order, SQLite and dashboard cont
 The master and assigned nodes must run the same Symphony revision for optional delegation. Before upgrading, drain active turns and let the master record their results. Upgrade the master and nodes together before resuming pickup.
 
 For the later master cutover, first let the old Mac master finish the Todo backlog and drain active turns and merge observations. Stop that master before enabling pickup on another host. Keep the stopped installation and its data directory available for rollback. Moving a live SQLite database or resuming a Mac-local Codex thread on Linux is outside this switch. Configure and authorize the Linux checkout and test its configuration with `doctor` before starting pickup.
+
+## Manual and scheduled upgrades
+
+Use a private inventory on the master and one dedicated tmux pane per installation. This is opt-in. No cron job is installed for you. The updater runs as the existing account, requires Node 24+, a current tmux with `respawn-pane -e`, noninteractive Git on every machine, and authenticated `gh` on the master. Configure SSH aliases and known hosts in advance. The master must be able to run `ssh -T -o BatchMode=yes ALIAS true` without interaction. Use the default tmux server for that account.
+
+### One-time setup
+
+First deploy a version with upgrade support to every host by the existing manual procedure. Drain the old master and workers before switching. In a fresh pane on each machine, run the following after selecting the account and PATH that should run Symphony. Use `worker` and the absolute worker YAML path on each worker. Keep secrets in private configuration. Recreated panes inherit the tmux environment, so do not rely on interactive shell setup.
+
+```sh
+cd /srv/symphony-machine
+tmux set-option -p remain-on-exit on
+export SYMPHONY_UPGRADE_DIR="$HOME/.local/state/symphony-upgrade"
+exec node --import tsx src/cli.ts run --config "$HOME/.config/symphony/master.yaml"
+```
+
+Use `exec` in the pane's original shell so the Node PID owns the pane. Set a unique short absolute control directory per installation, owned by the runner account with mode 0700. The local Unix socket exposes status and graceful shutdown only. The updater checks the running PID, pane, role, command, checkout, config path and worker slug. It will decline a different launch command or an unmanaged pane.
+
+Save an inventory like this outside Git at `~/.config/symphony/upgrade.json` with mode 0600. Use real absolute paths, including the complete PATH for Node, Git, tmux and the selected CLIs. Specify all remote node slugs declared by the master, or an empty workers array for a local installation. The session name identifies the existing session on that machine. Each checkout must be on the configured target branch with a standard GitHub HTTPS or SSH origin and installed dependencies.
+
+```json
+{
+  "repository": "joshua5201/symphony-machine",
+  "branch": "main",
+  "master": {
+    "dir": "/srv/symphony-machine",
+    "control": "/home/me/.local/state/symphony-upgrade",
+    "session": "symphony",
+    "config": "/home/me/.config/symphony/master.yaml",
+    "path": "/home/me/.local/bin:/usr/local/bin:/usr/bin:/bin",
+    "agents": ["codex"]
+  },
+  "workers": [{
+    "slug": "mac",
+    "ssh": "build-mac",
+    "dir": "/Users/me/symphony-machine",
+    "control": "/Users/me/.local/state/symphony-upgrade",
+    "session": "worker",
+    "config": "/Users/me/.config/symphony/worker.yaml",
+    "path": "/Users/me/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
+    "agents": ["codex", "agy"]
+  }]
+}
+```
+
+### Running an upgrade
+
+```sh
+inventory="$HOME/.config/symphony/upgrade.json"
+npm run upgrade -- --config "$inventory"
+npm run upgrade -- --config "$inventory" --agents
+npm run upgrade -- --config "$inventory" --all
+```
+
+Choose one invocation. The first checks the target tip against a merged GitHub PR, fast-forwards clean checkouts to that exact commit and runs `npm ci` for changed package files. It skips when every installation is already running that revision. The second leaves Git revisions unchanged and requires matching running checkouts. The third combines both operations in one shutdown. Either CLI mode can restart even when versions are unchanged. Only select required tools resolved through the inventory PATH. Codex must match the global npm install. Antigravity must support `agy update`. Unsupported installations are reported and skipped. There is no privilege escalation or login automation.
+
+For example, this optional crontab entry checks daily at 04:15 local time. Set PATH and authentication for the cron account, including access to the SSH agent if needed.
+
+```cron
+PATH=/home/me/.local/bin:/usr/local/bin:/usr/bin:/bin
+15 4 * * * cd /srv/symphony-machine && node --import tsx src/upgrade.ts --config /home/me/.config/symphony/upgrade.json --all --cron
+```
+
+Scheduled runs skip when busy or unable to establish idle status. Manual runs stop admission and wait for active work. One SIGINT per process lets the master collect results before workers stop. The updater checks every revision before starting workers and then the master in their original panes. It checks recovery and worker connectivity. Existing pause flags are preserved.
+
+Exit zero indicates success or an explicit skip, including lock contention. A failed CLI update returns nonzero even if the tool still starts and services recover. If a required CLI cannot start, drain evidence is missing, or a host fails during rollout, inspect the reported host and all panes. Do not send another interrupt. Restore tools and dependencies, verify the same merged revision everywhere and restart stopped installations with the original settings before resuming work. After a crash, check for live processes on all hosts before removing a stale `upgrade.lock` directory or `control.sock` in the private control directory. Never delete the SQLite store or worker journal to recover.

@@ -31,6 +31,7 @@ import { startDashboard } from "./dashboard.js";
 import { targetStateId } from "./targets.js";
 import { NodeTransport } from "./node-transport.js";
 import { NodeWorker } from "./node-worker.js";
+import { startUpgradeRuntime } from "./upgrade-runtime.js";
 
 const args = process.argv.slice(2);
 const command = args[0] ?? "help";
@@ -89,9 +90,12 @@ async function work(file: string) {
   });
   const stop = new AbortController();
   const interrupt = new AbortController();
+  let upgrade: Awaited<ReturnType<typeof startUpgradeRuntime>>;
+  let drained = false;
+  let signals = 0;
   const onStop = () => {
-    if (stop.signal.aborted) interrupt.abort();
-    else stop.abort();
+    if (++signals > 1) interrupt.abort();
+    stop.abort();
   };
   process.on("SIGINT", onStop);
   process.on("SIGTERM", onStop);
@@ -126,13 +130,35 @@ async function work(file: string) {
       codex,
       workflow: c.codex.workflow,
     });
+    upgrade = await startUpgradeRuntime({
+      role: "worker",
+      config: file,
+      slug: c.slug,
+      nodes: [],
+      status: () => ({ busy: worker.busy, online: [] }),
+      stopping: () => stop.signal.aborted,
+      stop: () => stop.abort(),
+    });
     console.log(`Runner ${c.slug} polling master. Ctrl+C drains current work.`);
     await worker.run(stop.signal, interrupt.signal);
+    drained = !interrupt.signal.aborted && !worker.busy;
+    if (upgrade?.requested && !drained)
+      throw new Error(
+        "Worker upgrade drain incomplete; check the worker journal",
+      );
   } finally {
+    stop.abort();
     process.removeListener("SIGINT", onStop);
     process.removeListener("SIGTERM", onStop);
-    await codex.close();
-    releaseLock();
+    try {
+      await codex.close();
+      releaseLock();
+    } catch (error) {
+      drained = false;
+      throw error;
+    } finally {
+      await upgrade?.finish(drained);
+    }
   }
 }
 
@@ -296,8 +322,11 @@ async function main() {
   let transport: NodeTransport | undefined;
   let machine: Machine | undefined;
   let dashboard: Awaited<ReturnType<typeof startDashboard>> | undefined;
+  let upgrade: Awaited<ReturnType<typeof startUpgradeRuntime>>;
   let stop = false;
   let signals = 0;
+  let ticking = false;
+  let drained = false;
   const onSignal = () => {
     signals++;
     stop = true;
@@ -418,6 +447,33 @@ async function main() {
       );
       log("dashboard_listening", { url: dashboard.url });
     }
+    if (process.env.SYMPHONY_UPGRADE_DIR !== undefined)
+      begin("upgrade_control_listen");
+    const runningMachine = machine;
+    const nodes = config.master?.nodes.map(({ slug }) => slug) ?? [];
+    const pendingSync = () => Boolean(store.get<unknown[]>("outbox")?.length);
+    upgrade = await startUpgradeRuntime({
+      role: "run",
+      config: file,
+      slug: config.master?.slug ?? "local",
+      nodes,
+      status: () => ({
+        busy: Boolean(
+          ticking ||
+          runningMachine.busy ||
+          runner.failure ||
+          transport?.hasPendingCommands() ||
+          transport?.awaitingReceipts ||
+          pendingSync(),
+        ),
+        online: nodes.filter((node) => transport?.status(node).online),
+      }),
+      stopping: () => stop,
+      stop: () => {
+        stop = true;
+        runningMachine.stop();
+      },
+    });
     stage = undefined;
     let mtime = statSync(file).mtimeMs;
     let reloadError = "";
@@ -443,13 +499,29 @@ async function main() {
         }
       }
       try {
+        ticking = true;
         await machine.tick();
       } catch (error) {
         log("tick_error", { error: String(error) });
+      } finally {
+        ticking = false;
       }
       if (!stop) await sleep(1000);
     }
     await machine.drain();
+    if (upgrade?.requested) {
+      if (!transport?.hasPendingCommands()) await transport?.waitForReceipts();
+      drained =
+        signals <= 1 &&
+        !runner.failure &&
+        !pendingSync() &&
+        !transport?.hasPendingCommands() &&
+        !transport?.awaitingReceipts;
+      if (!drained)
+        throw new Error(
+          "Master upgrade drain incomplete; check pending synchronization or remote work",
+        );
+    }
   } catch (error) {
     if (stage) {
       log("startup_failed", {
@@ -462,20 +534,29 @@ async function main() {
     }
     throw error;
   } finally {
+    stop = true;
     process.removeListener("SIGINT", onSignal);
     process.removeListener("SIGTERM", onSignal);
-    machine?.stop(true);
-    await runner.close();
     try {
-      await machine?.drain();
+      machine?.stop(!drained);
+      await runner.close();
+      try {
+        await machine?.drain();
+      } catch (error) {
+        drained = false;
+        log("shutdown_sync_pending", { error: String(error) });
+      }
+      await dashboard?.close();
+      await linear.close();
+      await transport?.close();
+      store.close();
+      releaseLock?.();
     } catch (error) {
-      log("shutdown_sync_pending", { error: String(error) });
+      drained = false;
+      throw error;
+    } finally {
+      await upgrade?.finish(drained);
     }
-    await dashboard?.close();
-    await linear.close();
-    await transport?.close();
-    store.close();
-    releaseLock?.();
   }
 }
 main().catch((error) => {

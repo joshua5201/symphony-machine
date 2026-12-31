@@ -108,6 +108,15 @@ export class NodeWorker {
     this.persist();
   }
 
+  get busy(): boolean {
+    return Boolean(
+      this.active.size ||
+      this.entries.size ||
+      this.journalFailure ||
+      this.options.codex.failure,
+    );
+  }
+
   async run(signal?: AbortSignal, interrupt?: AbortSignal): Promise<void> {
     const interruptActive = () => {
       for (const run of this.active.values()) run.abort.abort();
