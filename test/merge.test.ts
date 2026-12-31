@@ -79,6 +79,7 @@ function setup(
     targetRunsMissing: false,
     targetReads: 0,
     reviewFingerprint: "context-1",
+    reviews: [] as { state: string; commitId: string; body: string }[],
     plannedOrder: [] as string[],
     runner: async (input: any): Promise<any> => ({
       outcome: "completed",
@@ -176,7 +177,7 @@ function setup(
       return {
         fingerprint:
           number === 1 ? state.reviewFingerprint : `context-${number}`,
-        reviews: [],
+        reviews: state.reviews,
         comments: [],
         inlineComments: [],
       };
@@ -935,7 +936,16 @@ test("review waits for a fresh post-delay PR snapshot on the current head across
   );
 
   ci.rollup = [];
-  f.state.runner = async () => ready;
+  f.state.runner = async ({ prompt }) => {
+    const marker = prompt.match(/\[symphony-review [a-f0-9-]+ DECISION\]/)?.[0];
+    assert.ok(marker);
+    f.state.reviews.push({
+      state: "COMMENTED",
+      commitId: pr.head,
+      body: marker.replace("DECISION", "ready_to_merge"),
+    });
+    return ready;
+  };
   await review();
   assert.equal(issue.state, f.repo.states.ready_to_merge);
 });

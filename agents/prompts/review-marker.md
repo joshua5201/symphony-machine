@@ -1,0 +1,1 @@
+On resume, recheck the current head and replace any older marker in a saved draft. Include this exact marker in the GitHub COMMENT review body with DECISION replaced by your returned decision: [symphony-review {{attempt}} DECISION]

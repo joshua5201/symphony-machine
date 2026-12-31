@@ -386,9 +386,12 @@ export class Machine {
                 contents: JSON.stringify(override),
               }));
       }
+      input.prompt += "\n" + renderPrompt("antigravity/review-handoff");
+    }
+    if (stage === "review" && !input.reviewPosted) {
       input.prompt +=
         "\n" +
-        renderPrompt("antigravity/review-handoff", {
+        renderPrompt("review-marker", {
           attempt: job.reviewAttempt,
         });
     }
@@ -2007,7 +2010,6 @@ export class Machine {
               "Reviewer result conflicts with the posted GitHub COMMENT review decision",
             );
           if (
-            j.route?.provider === "antigravity" &&
             (result.decision !== "blocked" || postedDecision) &&
             !hasPostedReview(
               reviewedContext.reviews,

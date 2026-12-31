@@ -942,6 +942,36 @@ test("a human decision from a read-only reviewer reaches the coordinator", async
   assert.equal(response.result?.humanDecision, true);
 });
 
+test("print timeout retains its terminal cause regardless of earlier denials", async (t) => {
+  for (const denied_actions of [[], [{ action: "command" }]]) {
+    const { runner, input } = await fixture(t, {
+      result: {
+        status: "ERROR",
+        finished_reason: "print_timeout",
+        denied_actions,
+      },
+    });
+    const result = await runner.run({ ...input, role: "review" });
+    assert.equal(result.outcome, "failed");
+    assert.equal(result.failure, undefined);
+    assert.match(result.error!, /timeout/);
+  }
+});
+
+test("startup sign-in failure survives an empty terminal error without reclassifying active tool noise", async (t) => {
+  for (const init of [false, {}] as const) {
+    const { runner, input } = await fixture(t, {
+      init,
+      code: 1,
+      stderr: "Authentication required",
+      result: { status: "ERROR" },
+    });
+    const result = await runner.run(input);
+    assert.equal(result.outcome, "failed");
+    assert.equal(result.failure, init ? undefined : "auth");
+  }
+});
+
 test("terminal review denial is distinct from a waiting human question", async (t) => {
   for (const [result, expected] of [
     [

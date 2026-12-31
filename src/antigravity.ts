@@ -1021,19 +1021,21 @@ export class AntigravityRunner {
           "interrupted",
         );
 
+      if (terminal?.finished_reason === "print_timeout")
+        return failureResult("Antigravity exceeded its print timeout");
+
       const terminalError = string(terminal?.error).trim();
       if (
         code !== 0 ||
         terminal?.status !== "SUCCESS" ||
         terminal.finished_reason === "error" ||
-        terminal.finished_reason === "print_timeout" ||
         terminalError
       ) {
         const cause = terminalError
           ? classify(terminalError)
-          : terminal
-            ? undefined
-            : stderrFailure;
+          : !terminal || (!initialized && terminal.status === "ERROR")
+            ? stderrFailure
+            : undefined;
         if (cause === "auth")
           return failureResult(
             "Antigravity authentication required. Check agy sign-in and the configured Linear MCP connection.",
@@ -1055,7 +1057,7 @@ export class AntigravityRunner {
         const approvalDenied =
           cause === "approval" ||
           (!terminalError &&
-            terminal?.status !== "WAITING" &&
+            terminal?.status === "ERROR" &&
             Array.isArray(terminal?.denied_actions) &&
             terminal.denied_actions.length > 0);
         if (

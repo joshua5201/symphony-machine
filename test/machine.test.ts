@@ -399,9 +399,14 @@ test("lost lead connection reconciles the original work before review and cleans
   await f.machine.tick(now + 6_000);
   await until(() => nodes.runs.length === 2);
   assert.equal(nodes.runs[1].node, "linux-worker");
+  f.github.reviews.push(postedReview(nodes.runs[1].command.input));
   nodes.finish(nodes.runs[1].id, {
     outcome: "completed",
-    result: { decision: "ready_to_merge", summary: "Review complete" },
+    result: {
+      decision: "ready_to_merge",
+      summary: "Review complete",
+      prNumber: 1,
+    },
   });
   await f.machine.drain();
   assert.equal(f.linear.issues.get(task.id)!.state, repo.states.ready_to_merge);
@@ -800,12 +805,16 @@ test("maintenance capacity and idle checks apply independently to each repositor
     ],
   );
 
-  f.codex.runs
-    .find((run) => run.input.title === `${review.identifier} · Review`)!
-    .finish({
-      outcome: "completed",
-      result: { decision: "ready_to_merge", summary: "Verified.", prNumber: 2 },
-    });
+  const reviewer = f.codex.runs.find(
+    (run) => run.input.title === `${review.identifier} · Review`,
+  )!;
+  f.githubFor("other").reviews.push(
+    postedReview(reviewer.input, "ready_to_merge", 2),
+  );
+  reviewer.finish({
+    outcome: "completed",
+    result: { decision: "ready_to_merge", summary: "Verified.", prNumber: 2 },
+  });
   await until(() => f.machine.activeCount === 2);
   await f.machine.flush();
   await f.machine.tick(3_000);
@@ -949,6 +958,9 @@ test("the configured no-auto-pickup label also holds review until removed", asyn
   await until(() => f.codex.runs.length === 1);
   assert.equal(f.store.jobs()[0].issueId, automatic.id);
   assert.equal(f.linear.issues.get(manual.id)!.state, "In Review");
+  f.github.reviews.push(
+    postedReview(f.codex.runs[0].input, "ready_to_merge", 2),
+  );
   f.codex.runs[0].finish({
     outcome: "completed",
     result: {
@@ -1880,6 +1892,7 @@ test("a signature refresh during review preserves the verdict and prevents a dup
     await until(() => f.codex.runs.length === 1);
     const latest = f.linear.issues.get(task.id)!;
     latest.description = imageNode("second");
+    f.github.reviews.push(postedReview(f.codex.runs[0].input, decision));
     f.codex.runs[0].finish({
       outcome: "completed",
       result: { decision, summary: "reviewed", prNumber: 1 },
@@ -1984,6 +1997,38 @@ test("image rotation never waives head, CI or Linear state checks", async (t) =>
   }
 });
 
+test("Codex cannot promote a completed review without publication on this head and attempt", async (t) => {
+  for (const evidence of [
+    "missing",
+    "old head",
+    "old attempt",
+    "different decision",
+  ]) {
+    const task = issue(1, { state: "In Review", prUrls: [pr(1).url] });
+    const f = await fixture(t, [task]);
+    f.github.prs.set(1, pr(1));
+    await f.machine.tick(1000);
+    await until(() => f.codex.runs.length === 1);
+    const run = f.codex.runs[0];
+    const review = postedReview(
+      run.input,
+      evidence === "different decision" ? "needs_changes" : "ready_to_merge",
+    );
+    if (evidence === "old head") review.commitId = "old";
+    if (evidence === "old attempt")
+      review.body = "[symphony-review old ready_to_merge]";
+    if (evidence !== "missing") f.github.reviews.push(review);
+    run.finish({
+      outcome: "completed",
+      result: { decision: "ready_to_merge", summary: "reviewed", prNumber: 1 },
+    });
+    await f.machine.drain();
+    assert.equal(f.linear.issues.get(task.id)?.state, "Blocked");
+    assert.equal(f.store.jobs()[0].reviewedHead, undefined);
+    assert.match(f.linear.comments[0].body, /Missing GitHub COMMENT review/);
+  }
+});
+
 test("independent PR review promotes a delivery with a legacy label to the configured ready state without reviewing its own transition again", async (t) => {
   const task = issue(1, {
     state: "In Review",
@@ -2001,6 +2046,7 @@ test("independent PR review promotes a delivery with a legacy label to the confi
   assert.match(prompt, /設計風險檢查/);
   assert.match(prompt, /測試取捨/);
   assert.match(prompt, /GitHub PR/);
+  f.github.reviews.push(postedReview(f.codex.runs[0].input));
   f.codex.runs[0].finish({
     outcome: "completed",
     result: {
@@ -2022,6 +2068,7 @@ test("same-head Lead PR dispositions resume incremental review after findings re
   f.github.prs.set(1, pr(1));
   await f.machine.tick(1_000);
   await until(() => f.codex.runs.length === 1);
+  f.github.reviews.push(postedReview(f.codex.runs[0].input, "needs_changes"));
   f.codex.runs[0].finish({
     outcome: "completed",
     result: {
@@ -2047,6 +2094,7 @@ test("same-head Lead PR dispositions resume incremental review after findings re
   assert.match(prompt, /設計風險檢查.*within this round's scope/);
   assert.match(prompt, /unchanged and unaffected by the new diff/);
   assert.match(prompt, /reasoned Lead disposition/);
+  f.github.reviews.push(postedReview(f.codex.runs[1].input));
   f.codex.runs[1].finish({
     outcome: "completed",
     result: {
@@ -2082,6 +2130,10 @@ test("required human review holds In Review while failed review can be requeued 
       await f.machine.tick(1_000);
       await until(() => f.codex.runs.length === 1);
       const original = f.store.jobs()[0];
+      if (human)
+        f.github.reviews.push(
+          postedReview(f.codex.runs[0].input, "needs_human"),
+        );
       f.codex.runs[0].finish(
         human
           ? {
@@ -2557,7 +2609,11 @@ test("a rejected Auto preflight keeps the project on its chosen reviewer and nev
   assert.match(review.summary!, /Auto mode is unavailable/);
 });
 
-function postedReview(input: Pick<RunInput, "prompt">): PrReview {
+function postedReview(
+  input: Pick<RunInput, "prompt">,
+  decision = "ready_to_merge",
+  number = 1,
+): PrReview {
   const marker = input.prompt.match(
     /\[symphony-review [a-f0-9-]+ DECISION\]/,
   )?.[0];
@@ -2566,8 +2622,8 @@ function postedReview(input: Pick<RunInput, "prompt">): PrReview {
     id: 1,
     author: "reviewer",
     url: pr(1).url + "#pullrequestreview-1",
-    body: marker.replace("DECISION", "ready_to_merge"),
-    commitId: pr(1).head,
+    body: marker.replace("DECISION", decision),
+    commitId: pr(number).head,
     state: "COMMENTED",
     submittedAt: new Date().toISOString(),
   };
