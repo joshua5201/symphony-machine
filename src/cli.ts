@@ -144,7 +144,7 @@ async function work(file: string) {
     drained = !interrupt.signal.aborted && !worker.busy;
     if (upgrade?.requested && !drained)
       throw new Error(
-        "Worker upgrade drain incomplete; check the worker journal",
+        "Worker upgrade drain incomplete. Check the worker journal.",
       );
   } finally {
     stop.abort();
@@ -519,7 +519,7 @@ async function main() {
         !transport?.awaitingReceipts;
       if (!drained)
         throw new Error(
-          "Master upgrade drain incomplete; check pending synchronization or remote work",
+          "Master upgrade drain incomplete. Check pending synchronization or remote work.",
         );
     }
   } catch (error) {

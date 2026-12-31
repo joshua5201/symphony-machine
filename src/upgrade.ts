@@ -73,11 +73,13 @@ function connect(h: Host) {
         env: { ...process.env, PATH: h.path },
         stdio: ["pipe", "pipe", "ignore"],
       });
-  proc.on("error", () => proc.stdout.destroy());
-  proc.stdin.on("error", () => proc.stdout.destroy());
-  const replies = createInterface({ input: proc.stdout })[
-    Symbol.asyncIterator
-  ]();
+  // SSH can exit before consuming the first request. EPIPE does not
+  // guarantee stdout will deliver EOF to a waiting readline iterator.
+  const lines = createInterface({ input: proc.stdout });
+  const replies = lines[Symbol.asyncIterator]();
+  proc.once("close", () => lines.close());
+  proc.on("error", () => lines.close());
+  proc.stdin.on("error", () => lines.close());
   return {
     close: () => proc.stdin.end(),
     async send(request: Request): Promise<Report> {
