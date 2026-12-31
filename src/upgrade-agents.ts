@@ -38,8 +38,10 @@ function failure(result: SpawnSyncReturns<string>) {
   if (result.status !== 0) return `exit ${result.status ?? "unknown"}`;
 }
 
-function executableOnPath(name: string) {
-  for (const directory of (process.env.PATH ?? "").split(delimiter)) {
+export function executableOnPath(name: string) {
+  for (const directory of name.includes("/")
+    ? [process.cwd()]
+    : (process.env.PATH ?? "").split(delimiter)) {
     const candidate = resolve(directory, name);
     try {
       accessSync(candidate, constants.X_OK);

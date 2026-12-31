@@ -28,7 +28,7 @@ function shellQuote(value: string) {
   return `'${value.replaceAll("'", "'\\''")}'`;
 }
 
-async function fleet(t: TestContext) {
+async function fleet(t: TestContext, alternateAgy = false) {
   const tmuxBinary = execFileSync("sh", ["-c", "command -v tmux"], {
     encoding: "utf8",
     timeout: 5_000,
@@ -79,6 +79,8 @@ async function fleet(t: TestContext) {
   for (const name of ["tmux", "ssh", "gh", "npm", "agy"]) {
     writeFileSync(join(bin, name), readFileSync(tool), { mode: 0o755 });
   }
+  const other = file("other agy");
+  writeFileSync(other, "#!/bin/sh\necho 1.0.0\n", { mode: 0o755 });
   const codex = file("npm/@openai/codex/bin/codex.js");
   mkdirSync(dirname(codex), { recursive: true });
   writeFileSync(codex, readFileSync(tool), { mode: 0o755 });
@@ -117,7 +119,11 @@ async function fleet(t: TestContext) {
     mkdirSync(control, { mode: 0o700 });
     writeFileSync(
       config,
-      JSON.stringify({ shared: root, paused: name === "master" }),
+      JSON.stringify({
+        shared: root,
+        paused: name === "master",
+        agy: alternateAgy ? other : join(bin, "agy"),
+      }),
       { mode: 0o600 },
     );
     git(root, "clone", origin, dir);
@@ -299,6 +305,7 @@ test("manual upgrade drains and accounts for an active result before restarting 
     result = await first;
   }
   expectResult(result, 0, /upgrad|updated|restart/i);
+  await f.waitFor("master dispatch enabled " + head);
   const events = f.events();
   assert.ok(events.includes("master admission closed"), events.join("\n"));
   assert.ok(
@@ -415,4 +422,23 @@ test("cron tool-only update leaves the fleet stopped if a required tool cannot l
   assert.deepEqual(f.signals(), ["master SIGINT", "worker SIGINT"]);
   assert.equal(f.pane("master").dead, true);
   assert.equal(f.pane("worker").dead, true);
+});
+
+test("a different configured CLI fails preflight before touching either installation", async (t) => {
+  const f = await fleet(t, true);
+  expectResult(await f.run("--agents"), 1, /agy.*skipped.*PATH/i);
+  assert.deepEqual(f.signals(), []);
+  assert.ok(!f.events().some((event) => event.endsWith("updater")));
+});
+
+test("a running worker that fails to reconnect leaves the restarted master holding dispatch", async (t) => {
+  const f = await fleet(t);
+  const head = f.advance();
+  f.set("disconnect");
+  const result = await f.run();
+  expectResult(result, 1, /connections.*test-worker/i);
+  assert.equal(f.pane("master").dead, false);
+  assert.equal(f.pane("worker").dead, false);
+  assert.ok(f.events().includes("master ready " + head + " paused"));
+  assert.ok(!f.events().includes("master dispatch enabled " + head));
 });

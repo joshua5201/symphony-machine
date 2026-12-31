@@ -4,7 +4,7 @@ import { createConnection } from "node:net";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { setTimeout as sleep } from "node:timers/promises";
-import { updateAgents } from "./upgrade-agents.js";
+import { executableOnPath, updateAgents } from "./upgrade-agents.js";
 import type { Request, Host } from "./upgrade.js";
 
 export type Phase = "check" | "stop" | "apply" | "verify" | "start" | "online";
@@ -18,6 +18,9 @@ export type Report = {
   failed?: boolean;
 };
 type Status = {
+  held: boolean;
+  commands: Record<"codex" | "agy", string>;
+  installations: Partial<Record<"codex" | "agy", string>>;
   execPath: string;
   argv: string[];
   execArgv: string[];
@@ -100,7 +103,9 @@ function pane(h: Host, expected = initial.pane) {
 
 function control(
   h: Host,
-  stop?: { pid: number; cron: boolean },
+  request?:
+    | { action: "stop"; pid: number; cron: boolean }
+    | { action: "release"; pid: number },
 ): Promise<Status> {
   return new Promise((resolve, reject) => {
     const s = createConnection(join(h.control, "control.sock"));
@@ -108,11 +113,7 @@ function control(
     s.on("error", () => reject(Error("runtime control unavailable")));
     s.setTimeout(15000, () => s.destroy(Error("runtime timeout")));
     s.on("connect", () =>
-      s.write(
-        JSON.stringify(
-          stop ? { action: "stop", ...stop } : { action: "status" },
-        ) + "\n",
-      ),
+      s.write(JSON.stringify(request ?? { action: "status" }) + "\n"),
     );
     s.on("data", (chunk) => {
       data += chunk;
@@ -152,6 +153,18 @@ function owned(h: Host, s: Status) {
     "wrong runtime, tmux pane, config or role",
   );
 }
+function checkTools(h: Host, original: boolean) {
+  for (const agent of h.agents) {
+    const selected = executableOnPath(agent);
+    requireState(
+      selected &&
+        selected === executableOnPath(initial.commands[agent]) &&
+        (!original || selected === initial.installations[agent]),
+      agent +
+        " update skipped: check runner command and inventory PATH for a matching installation",
+    );
+  }
+}
 let initial: Status;
 let base: string;
 let target: string;
@@ -177,6 +190,11 @@ async function phase(r: Request): Promise<Report> {
         throw e;
       }
       owned(h, initial);
+      requireState(
+        initial.held === false,
+        "previous upgrade recovery still pending",
+      );
+      if (r.agents) checkTools(h, true);
       requireState(
         /^[0-9a-f]{40}$/.test(initial.revision),
         "unknown running revision",
@@ -206,6 +224,7 @@ async function phase(r: Request): Promise<Report> {
       const marker = join(h.control, "drained-" + initial.pid);
       requireState(!existsSync(marker), "stale drain marker");
       const result = await control(h, {
+        action: "stop",
         pid: initial.pid,
         cron: !h.ssh && r.cron,
       });
@@ -247,11 +266,13 @@ async function phase(r: Request): Promise<Report> {
       )
         exec("npm", "ci");
       if (!r.agents || !h.agents.length) return {};
+      checkTools(h, true);
       const result = updateAgents([...new Set(h.agents)]);
       if (!result.usable)
         throw Error(
           result.messages.join(", ") + " — repair required CLI before restart",
         );
+      checkTools(h, false);
       return result;
     }
     case "verify":
@@ -279,6 +300,8 @@ async function phase(r: Request): Promise<Report> {
         "PATH=" + h.path,
         "-e",
         "SYMPHONY_UPGRADE_DIR=" + h.control,
+        "-e",
+        "SYMPHONY_UPGRADE_HOLD=" + (h.ssh ? "0" : "1"),
         process.execPath,
         "--import",
         "tsx",
@@ -290,7 +313,8 @@ async function phase(r: Request): Promise<Report> {
     }
     // fall through to readiness check
     case "online": {
-      for (let i = 0; i < 180; i++) {
+      let missing = initial.nodes;
+      for (let i = 0; i < (r.phase === "start" ? 180 : 10); i++) {
         await sleep(1000);
         requireState(!pane(h).dead, "startup failed, inspect tmux pane");
         const s = await control(h).catch(() => undefined);
@@ -300,16 +324,25 @@ async function phase(r: Request): Promise<Report> {
           s.revision === target && s.slug === initial.slug,
           "unexpected runtime revision or slug",
         );
+        requireState(s.held === !h.ssh, "unexpected dispatch hold");
         if (r.phase === "start") return { messages: ["ready " + s.revision] };
         requireState(
           JSON.stringify(s.nodes.sort()) ===
             JSON.stringify(initial.nodes.sort()),
           "configured nodes changed",
         );
-        if (s.nodes.every((n) => s.online.includes(n)))
+        missing = s.nodes.filter((n) => !s.online.includes(n));
+        if (!missing.length) {
+          const released = await control(h, { action: "release", pid: s.pid });
+          requireState(
+            released.result === "ready" && !released.held,
+            "fleet changed before dispatch release, check " +
+              s.nodes.join(", "),
+          );
           return { messages: ["online", ...s.nodes] };
+        }
       }
-      throw Error("check startup and node connections");
+      throw Error("check startup and node connections: " + missing.join(", "));
     }
   }
 }

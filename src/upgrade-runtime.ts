@@ -3,7 +3,10 @@ import { lstatSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { isAbsolute, join, resolve } from "node:path";
 
+import { executableOnPath } from "./upgrade-agents.js";
+
 type Options = {
+  commands: Record<"codex" | "agy", string>;
   role: "run" | "worker";
   config: string;
   slug: string;
@@ -14,7 +17,11 @@ type Options = {
   stop: () => void;
 };
 
-type Request = { action: "status" | "stop"; pid?: number; cron?: boolean };
+type Request = {
+  action: "status" | "stop" | "release";
+  pid?: number;
+  cron?: boolean;
+};
 type Result = "ready" | "busy" | "stopping" | "refused";
 
 function parseRequest(line: string): Request | undefined {
@@ -22,7 +29,9 @@ function parseRequest(line: string): Request | undefined {
     const request: Partial<Request> | null = JSON.parse(line);
     if (
       request &&
-      (request.action === "status" || request.action === "stop") &&
+      (request.action === "status" ||
+        request.action === "stop" ||
+        request.action === "release") &&
       (request.cron === undefined || typeof request.cron === "boolean") &&
       (request.pid === undefined || Number.isSafeInteger(request.pid))
     )
@@ -60,7 +69,14 @@ export async function startUpgradeRuntime(options: Options) {
     cwd,
     encoding: "utf8",
   }).trim();
+  let held =
+    options.role === "run" && process.env.SYMPHONY_UPGRADE_HOLD === "1";
   const identity = {
+    commands: options.commands,
+    installations: {
+      codex: executableOnPath(options.commands.codex),
+      agy: executableOnPath(options.commands.agy),
+    },
     pid,
     pane: process.env.TMUX_PANE ?? "",
     cwd,
@@ -98,7 +114,17 @@ export async function startUpgradeRuntime(options: Options) {
               ? "busy"
               : "ready";
       } else if (request && request.pid === pid && !closing) {
-        if (requested) result = "stopping";
+        if (request.action === "release") {
+          if (
+            held &&
+            !requested &&
+            !options.stopping() &&
+            options.nodes.every((n) => status.online.includes(n))
+          ) {
+            held = false;
+            result = "ready";
+          }
+        } else if (requested) result = "stopping";
         else if (!options.stopping()) {
           if (request.cron && status.busy) result = "busy";
           else {
@@ -109,7 +135,9 @@ export async function startUpgradeRuntime(options: Options) {
           }
         }
       }
-      connection.end(JSON.stringify({ ...identity, ...status, result }) + "\n");
+      connection.end(
+        JSON.stringify({ ...identity, ...status, held, result }) + "\n",
+      );
     };
     connection.on("data", onData);
   });
@@ -132,6 +160,9 @@ export async function startUpgradeRuntime(options: Options) {
     throw error;
   }
   return {
+    get held() {
+      return held;
+    },
     get requested() {
       return requested;
     },

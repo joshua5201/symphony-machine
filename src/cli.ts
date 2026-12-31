@@ -131,6 +131,10 @@ async function work(file: string) {
       workflow: c.codex.workflow,
     });
     upgrade = await startUpgradeRuntime({
+      commands: {
+        codex: c.codex.command,
+        agy: c.antigravity?.command ?? "agy",
+      },
       role: "worker",
       config: file,
       slug: c.slug,
@@ -453,6 +457,10 @@ async function main() {
     const nodes = config.master?.nodes.map(({ slug }) => slug) ?? [];
     const pendingSync = () => Boolean(store.get<unknown[]>("outbox")?.length);
     upgrade = await startUpgradeRuntime({
+      commands: {
+        codex: config.codex.command,
+        agy: config.antigravity?.command ?? "agy",
+      },
       role: "run",
       config: file,
       slug: config.master?.slug ?? "local",
@@ -477,12 +485,17 @@ async function main() {
     stage = undefined;
     let mtime = statSync(file).mtimeMs;
     let reloadError = "";
+    if (upgrade?.held) log("upgrade_waiting_for_fleet");
     while (!stop) {
       if (runner.failure)
         throw new Error(
           `Codex app-server unavailable: ${runner.failure}. Restart the runner to resume preserved work.`,
         );
       try {
+        if (upgrade?.held) {
+          await sleep(250);
+          continue;
+        }
         const next = statSync(file).mtimeMs;
         if (next !== mtime) {
           const updated = loadConfig(file);

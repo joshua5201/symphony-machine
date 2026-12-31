@@ -59,16 +59,16 @@ test(
       encoding: "utf8",
     }).trim();
     const pid = process.pid;
-  const kill = t.mock.method(
-    process,
-    "kill",
-    (target: number, signal: NodeJS.Signals) => {
-      assert.equal(target, pid);
-      assert.equal(signal, "SIGINT");
-      assert.equal(stopping, true);
-      return true;
-    },
-  );
+    const kill = t.mock.method(
+      process,
+      "kill",
+      (target: number, signal: NodeJS.Signals) => {
+        assert.equal(target, pid);
+        assert.equal(signal, "SIGINT");
+        assert.equal(stopping, true);
+        return true;
+      },
+    );
     const oldDirectory = process.env.SYMPHONY_UPGRADE_DIR;
     process.env.SYMPHONY_UPGRADE_DIR = directory;
     t.after(() => {
@@ -79,6 +79,7 @@ test(
     let busy = false;
     let stopping = false;
     const options = {
+      commands: { codex: process.execPath, agy: "/absent-test-agy" },
       role: "run" as const,
       config,
       slug: "master",
@@ -100,6 +101,9 @@ test(
     await assert.rejects(startUpgradeRuntime(options), { code: "EADDRINUSE" });
     assert.deepEqual(await request(directory, { action: "status" }), {
       pid,
+      commands: options.commands,
+      installations: { codex: process.execPath },
+      held: false,
       cwd: process.cwd(),
       pane: process.env.TMUX_PANE ?? "",
       role: "run",
