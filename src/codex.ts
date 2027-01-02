@@ -1,5 +1,4 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { createInterface } from "node:readline";
 import { SharedAuthError } from "./recovery.js";
 
 export interface AgentResult {
@@ -278,15 +277,22 @@ export class CodexRunner {
     child.stdin.on("error", fail);
     child.stderr.setEncoding("utf8");
     child.stderr.on("data", (text) => this.emit({ type: "stderr", text }));
-    const lines = createInterface({ input: child.stdout });
-    lines.on("line", (line) => {
-      if (!line.trim()) return;
-      try {
-        this.receive(object(JSON.parse(line)));
-      } catch (error) {
-        this.fail(
-          new Error(`Invalid app-server message: ${errorMessage(error)}`),
-        );
+    // readline also splits on U+2028 and U+2029, valid JSON string content.
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("error", fail);
+    let pending = "";
+    child.stdout.on("data", (chunk: string) => {
+      const lines = chunk.split("\n");
+      lines[0] = pending + lines[0];
+      pending = lines.pop()!;
+      for (const line of lines) {
+        if (!line.trim()) continue;
+        try {
+          this.receive(object(JSON.parse(line)));
+        } catch (error) {
+          fail(new Error(`Invalid app-server message: ${errorMessage(error)}`));
+          return;
+        }
       }
     });
     try {

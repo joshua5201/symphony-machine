@@ -108,6 +108,19 @@ function setup(config: Record<string, unknown> = {}, requestTimeoutMs = 2_000) {
   return { runner, events, requests };
 }
 
+test("preserves Unicode line and paragraph separators in app-server messages", async (t) => {
+  const text = "Swift: before\u2028between\u2029after";
+  const { runner } = setup({ text });
+  t.after(() => runner.close());
+  const result = await runner.run({
+    cwd: "/tmp",
+    prompt: "test",
+    outputFormat: "text",
+  });
+  assert.equal(result.outcome, "completed", result.error);
+  assert.equal(result.text, text);
+});
+
 test("initializes managed ChatGPT auth, streams separate concurrent threads, and resumes a thread", async (t) => {
   const { runner, events, requests } = setup();
   t.after(() => runner.close());
